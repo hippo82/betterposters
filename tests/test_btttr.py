@@ -5,7 +5,7 @@ import requests
 
 from app import btttr, config
 
-from tests.conftest import FakeResponse, FakeSession
+from tests.support import FakeResponse, FakeSession
 
 
 @pytest.fixture
@@ -67,6 +67,11 @@ def test_result_is_cached_per_key(fake):
     assert btttr.fetch_poster("tt1", '"a"') == ("unchanged", None, '"a"')
     assert btttr.fetch_poster("tt1", '"a"') == ("unchanged", None, '"a"')
     assert len(fake.calls) == 1
+
+    # a different etag is a different cache key: it must issue its own request
+    fake.queue(FakeResponse(304))
+    assert btttr.fetch_poster("tt1", '"b"') == ("unchanged", None, '"b"')
+    assert len(fake.calls) == 2
 
 
 def test_clear_cache_forces_refetch(fake):
