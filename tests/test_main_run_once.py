@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from app import btttr, config, db, main
+from app import btttr, config, db, jellyfin, main
 
 from tests.support import fetch_all
 
@@ -471,6 +471,26 @@ def test_progress_ends_at_total(report_progress, run_env):
     assert seen[-1]["processed"] == seen[-1]["total"] == 2
 
 
+def test_progress_is_reset_when_a_collaborator_raises(run_env, monkeypatch):
+    """An escaping exception must not leave the snapshot stuck at running."""
+    run_env(
+        items=[item("m1", imdb="tt1")],
+        fresh_tags={"m1": "t1"},
+        posters=fixed("changed", b"x", '"e1"'),
+    )
+
+    def explode(item_id, data):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(jellyfin, "upload_image", explode)
+
+    with pytest.raises(RuntimeError):
+        main.run_once(False)
+
+    assert main.progress["running"] is False
+    assert main.progress["phase"] is None
+
+
 @pytest.mark.parametrize(
     ("status", "db_tag", "db_etag", "current_tag", "posters", "expected"),
     [
@@ -534,3 +554,54 @@ def test_update_item_returns_the_same_outcomes_as_run_once(
     if status == "unchanged" and db_tag != current_tag:
         # the restore branch refetches the current source version unconditionally
         assert env.calls["fetch"] == [("tt1", None)]
+
+
+@pytest.mark.parametrize(
+    ("force", "status", "posters", "expected_etag"),
+    [
+        (True, "changed", None, '"e2"'),
+        (False, "unchanged", fixed("changed", b"restored", '"e2"'), '"e1"'),
+        (False, "changed", None, '"e2"'),
+    ],
+    ids=["force", "restore", "changed"],
+)
+def test_success_clears_a_previous_error(
+    run_env, db_path, force, status, posters, expected_etag
+):
+    """Every successful update path must clear the GUI's error state.
+
+    save_poster only clears last_error/error_at when name/type are supplied,
+    so all three success call sites pass them.
+    """
+    seed(db_path, "m1", "tt1", "old", '"e1"')
+    conn = db.init_db()
+    db.mark_error(conn, "m1", "boom")
+    conn.close()
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [("boom",)]
+
+    env = run_env(posters=posters)
+    conn = db.init_db()
+    try:
+        record = item("m1", imdb="tt1", name="M1")
+        outcome = main.update_item(
+            conn,
+            record,
+            "tt1",
+            "t1",
+            '"e1"',
+            status,
+            b"jpg",
+            '"e2"',
+            "t9",
+            force=force,
+        )
+    finally:
+        conn.close()
+
+    assert outcome == "updated"
+    assert env.calls["upload"] == [
+        ("m1", b"restored" if status == "unchanged" else b"jpg")
+    ]
+    assert fetch_all(
+        db_path, "SELECT last_error, error_at, image_tag, source_etag FROM posters"
+    ) == [(None, None, "t9", expected_etag)]

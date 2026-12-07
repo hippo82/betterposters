@@ -9,6 +9,7 @@ from tests.support import RunEnv
 
 _CONFIG_KEYS = [k for k in vars(config) if k.isupper()]
 _LAST_RESULT_KEYS = tuple(main.last_result)
+_PROGRESS_DEFAULT = dict(main.progress)
 _UNSET = object()
 
 # app.api writes one row per request via db.log_api_request; the api_state
@@ -112,6 +113,7 @@ def reset_run_state():
     main.shutdown_event.clear()
     main.last_result.clear()
     main.last_result.update({k: None for k in _LAST_RESULT_KEYS})
+    main.progress = dict(_PROGRESS_DEFAULT)
     yield
     main.shutdown_event.clear()
 
