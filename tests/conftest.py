@@ -2,13 +2,17 @@ import types
 
 import pytest
 
-from app import btttr, config, jellyfin, main
+from app import api, btttr, config, jellyfin, main
 
 from tests.support import FakeSession, RunEnv
 
 _CONFIG_KEYS = [k for k in vars(config) if k.isupper()]
 _LAST_RESULT_KEYS = tuple(main.last_result)
 _UNSET = object()
+
+# app.api writes one row per request via db.log_api_request; the api_state
+# fixture replaces it with this recorder so the repository database stays clean.
+API_LOG_CALLS = []
 
 
 def _unexpected_fetch(imdb_id, etag):
@@ -37,6 +41,45 @@ def db_path(tmp_path, monkeypatch):
 @pytest.fixture
 def fake_session():
     return FakeSession([])
+
+
+@pytest.fixture(autouse=True)
+def api_state(monkeypatch):
+    """Reset app.api's module-level state and redirect its request logging.
+
+    app.api keeps rate-limit and auth-failure counters in module globals and
+    calls db.log_api_request for every non-health request. Without this the
+    counters leak between tests and /status writes to the repository database.
+    """
+    API_LOG_CALLS.clear()
+    for store in (
+        api._auth_failures,
+        api._refresh_hits,
+        api._status_hits,
+        api._refresh_global,
+    ):
+        store.clear()
+    # Patch the name api.db, not db.log_api_request: app.db is the same module
+    # object, so patching the attribute would break tests that exercise the
+    # real db.log_api_request.
+    monkeypatch.setattr(
+        api,
+        "db",
+        types.SimpleNamespace(log_api_request=lambda **kw: API_LOG_CALLS.append(kw)),
+    )
+    monkeypatch.setattr(config, "API_TOKEN", "secret")
+    monkeypatch.setattr(config, "API_RATE_LIMIT", 100)
+    monkeypatch.setattr(config, "API_GLOBAL_REFRESH_LIMIT", 100)
+    monkeypatch.setattr(config, "API_STATUS_RATE_LIMIT", 100)
+    monkeypatch.setattr(config, "AUTH_FAIL_LIMIT", 5)
+    # pinned so the lockout Retry-After value does not depend on a local .env
+    monkeypatch.setattr(config, "AUTH_LOCKOUT_MINUTES", 10)
+
+
+@pytest.fixture
+def api_log_calls():
+    """The recorder that api uses instead of db.log_api_request."""
+    return API_LOG_CALLS
 
 
 @pytest.fixture(autouse=True)
