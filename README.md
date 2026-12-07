@@ -171,14 +171,19 @@ Cloudflare; `/health` stays loopback-only for the Docker healthcheck.
 
 ## Tests
 
-The suite runs offline (no Jellyfin or btttr.cc access required):
+The suite runs offline (no Jellyfin or btttr.cc access required). From a fresh
+clone, which has no virtual environment and no published project manifest:
 
 ```bash
-uv pip install pytest     # once
-uv run pytest -q
+uv venv
+uv pip install pytest requests python-dotenv
+uv run --no-sync pytest -q
 ```
 
-CI runs the same command on every push (`.github/workflows/tests.yml`).
+`--no-sync` is used because the repo does not publish `pyproject.toml`, so `uv`
+must be told not to resolve a project environment. CI
+(`.github/workflows/tests.yml`) runs `pip install pytest requests python-dotenv`
+followed by `pytest -q` on every push and pull request.
 
 ## Acknowledgments
 

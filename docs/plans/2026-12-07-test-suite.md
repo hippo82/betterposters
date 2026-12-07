@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.13, pytest (plain, no plugins), stdlib `http.server`/`sqlite3`/`urllib`, `requests` (already a runtime dependency) for the API client side, `uv` as the environment manager.
 
-**Spec:** `docs/specs/2026-12-07-test-suite-design.md` (working copy: `.plans/2026-12-07-test-suite-design.md`)
+**Spec:** `docs/specs/2026-12-07-test-suite-design.md` (canonical; the `docs/` copies are the published versions)
 
 ## Global Constraints
 
@@ -564,10 +564,11 @@ CI runs the same command on every push (`.github/workflows/tests.yml`).
 
 ```bash
 mkdir -p docs/specs docs/plans
-cp .plans/2026-12-07-test-suite-design.md docs/specs/
-cp .plans/2026-12-07-test-suite.md docs/plans/
-rm -rf .plans
+cp .plans/2026-12-07-test-suite-design.md docs/specs/2026-12-07-test-suite-design.md
+cp .plans/2026-12-07-test-suite.md docs/plans/2026-12-07-test-suite.md
 ```
+
+`.plans/` stays in place (it is excluded via `.git/info/exclude`) and is not published.
 
 - [ ] **Step 4: Verify the workflow locally**
 
