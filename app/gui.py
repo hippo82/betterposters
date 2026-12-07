@@ -34,7 +34,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import config, db, logbuf
 
@@ -56,6 +56,7 @@ class GuiDeps:
         retry_item: Callable[..., Any] | None = None,
         sync_lock: Any | None = None,  # threading.Lock is a factory, not a type
         last_result: dict[str, Any] | None = None,
+        result_snapshot: Callable[[], dict[str, Any]] | None = None,
         progress_getter: Callable[[], dict[str, Any]] | None = None,
         start_time: float | None = None,
         db_path: str | None = None,
@@ -67,6 +68,7 @@ class GuiDeps:
         self.retry_item = retry_item
         self.sync_lock = sync_lock
         self.last_result = last_result if last_result is not None else {}
+        self.result_snapshot = result_snapshot or (lambda: dict(self.last_result))
         self.progress_getter = progress_getter or (lambda: {})
         self.start_time = start_time if start_time is not None else time.monotonic()
         self.db_path = db_path if db_path is not None else config.DB_PATH
@@ -115,7 +117,14 @@ def _strip_port(host: str) -> str:
     host = host.strip().lower()
     if host.startswith("["):
         end = host.find("]")
-        return host[: end + 1] if end != -1 else host
+        if end == -1:
+            return host
+        bracket = host[: end + 1]
+        rest = host[end + 1 :]
+        # nothing after "]" except ":digits"; anything else must not match
+        if rest == "" or (rest[0] == ":" and rest[1:].isdigit()):
+            return bracket
+        return host
     if host.count(":") == 1:
         name, port = host.rsplit(":", 1)
         if port.isdigit():
@@ -166,6 +175,12 @@ def _query_int(
     if maximum is not None:
         value = min(maximum, value)
     return value
+
+
+def _connect_read_only(path: str) -> sqlite3.Connection:
+    """Open an existing database for reading; never create a missing file."""
+    quoted = quote(str(path), safe="/:")
+    return sqlite3.connect(f"file:{quoted}?mode=ro", uri=True, timeout=5)
 
 
 def _gui_version(dist_dir: str) -> str:
@@ -235,10 +250,13 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
     def _method_not_allowed(self) -> None:
         if not self._guard():
             return
+        # The body was not read, so the socket cannot be reused for the next
+        # request: tell the client (and ourselves) to close it.
+        self.close_connection = True
         self._send(
             405,
             {"error": "method not allowed"},
-            extra_headers={"Allow": "GET"},
+            extra_headers={"Allow": "GET", "Connection": "close"},
         )
 
     def do_GET(self) -> None:
@@ -264,7 +282,7 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         self._send(
             200,
             {
-                "last_result": dict(self.deps.last_result),
+                "last_result": self.deps.result_snapshot(),
                 "progress": dict(self.deps.progress_getter() or {}),
                 "gui_version": _gui_version(self.deps.dist_dir),
                 "uptime_seconds": max(0, int(time.monotonic() - self.deps.start_time)),
@@ -272,7 +290,7 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         )
 
     def _handle_items(self, query: dict[str, list[str]]) -> None:
-        offset = _query_int(query, "offset", default=0, minimum=0)
+        offset = _query_int(query, "offset", default=0, minimum=0, maximum=10**9)
         limit = _query_int(query, "limit", default=50, minimum=1, maximum=200)
         name = (query.get("q") or [""])[0].strip() or None
         type_ = (query.get("type") or [""])[0].strip() or None
@@ -282,13 +300,14 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
 
         conn = None
         try:
+            # read-only: a missing DB must be a 503, not a newly created file.
             # busy_timeout: a GUI read must not block the handler thread
             # behind a writer; the design maps that to a 503 instead.
-            conn = sqlite3.connect(self.deps.db_path, timeout=5)
+            conn = _connect_read_only(self.deps.db_path)
             rows, total = db.list_items(
                 conn, offset=offset, limit=limit, q=name, type_=type_, state=state
             )
-        except sqlite3.Error:
+        except (sqlite3.Error, OverflowError):
             self._send(503, {"error": "database unavailable"})
             return
         finally:

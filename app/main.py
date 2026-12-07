@@ -104,6 +104,8 @@ OUTCOME_COUNTERS = {
 }
 
 
+result_lock = threading.Lock()
+
 last_result = {
     "updated": None,
     "skipped": None,
@@ -121,10 +123,20 @@ last_result = {
 }
 
 
+def result_snapshot():
+    """Return a consistent copy of the last run summary.
+
+    ``_publish_result`` swaps the dict contents under ``result_lock``; readers
+    outside main must take the same lock so a poll never sees the empty window
+    between clear() and update().
+    """
+    with result_lock:
+        return dict(last_result)
+
+
 def _publish_result(updated, skipped, failed, started, by_type=None):
     now = datetime.now(timezone.utc)
-    last_result.clear()
-    last_result.update({
+    snapshot = {
         "updated": updated,
         "skipped": skipped,
         "errors": failed,
@@ -139,7 +151,10 @@ def _publish_result(updated, skipped, failed, started, by_type=None):
         if config.RUN_INTERVAL_MINUTES > 0 else None,
         "duration_seconds": int(time.monotonic() - started),
         "uptime_seconds": int(time.monotonic() - START_TIME),
-    })
+    }
+    with result_lock:
+        last_result.clear()
+        last_result.update(snapshot)
 
 
 def update_item(
@@ -449,6 +464,7 @@ def main():
                         retry_item=None,  # the retry route arrives in Task 5
                         sync_lock=sync_lock,
                         last_result=last_result,
+                        result_snapshot=result_snapshot,
                         progress_getter=lambda: progress,
                         start_time=START_TIME,
                         db_path=config.DB_PATH,

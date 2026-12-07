@@ -36,7 +36,9 @@ AUTH_LOCKOUT_MINUTES = int(os.getenv("AUTH_LOCKOUT_MINUTES", "10") or 10)
 
 # --- Web GUI ("" = GUI disabled) ---
 GUI_PORT = os.getenv("GUI_PORT", "")
-GUI_BIND = os.getenv("GUI_BIND", "0.0.0.0")
+# loopback by default: the GUI has no auth and Host is client-controlled.
+# The container sets GUI_BIND=0.0.0.0 explicitly (Task 10), never this default.
+GUI_BIND = os.getenv("GUI_BIND", "127.0.0.1")
 # built SPA directory; docker copies web/dist here, next to the root main.py
 GUI_DIST = os.getenv(
     "GUI_DIST",

@@ -7,6 +7,7 @@ collaborators injected through ``GuiDeps`` are fakes; the database and the log
 buffer are the real implementations over ``tmp_path``.
 """
 
+import http.client
 import http.server
 import threading
 import time
@@ -16,7 +17,7 @@ from datetime import datetime, timezone
 import pytest
 import requests
 
-from app import config, db, gui, logbuf
+from app import config, db, gui, logbuf, main
 
 SECRET_KEY = "real-api-key"
 SECRET_TOKEN = "real-api-token"
@@ -163,6 +164,7 @@ def test_items_route_passes_filters(client, gui_server, db_path):
         pytest.param({"limit": "0"}, (0, 1), id="limit-floor"),
         pytest.param({"offset": "-5"}, (0, 50), id="offset-floor"),
         pytest.param({"offset": "2"}, (2, 50), id="offset-passed"),
+        pytest.param({"offset": str(10**20)}, (10**9, 50), id="offset-capped"),
         pytest.param({"limit": "nope"}, (0, 50), id="invalid-falls-back"),
     ],
 )
@@ -172,6 +174,38 @@ def test_items_pagination_is_bounded(client, gui_server, db_path, params, expect
     body = client.get(f"{gui_server.url}/api/items", params=params, timeout=5).json()
 
     assert (body["offset"], body["limit"]) == expected
+
+
+def test_items_before_schema_returns_503_without_creating_db(
+    client, gui_server, tmp_path
+):
+    missing = tmp_path / "missing.db"
+    gui_server.deps.db_path = str(missing)
+
+    response = client.get(f"{gui_server.url}/api/items", timeout=5)
+
+    assert response.status_code == 503
+    assert response.json() == {"error": "database unavailable"}
+    assert missing.exists() is False
+
+
+def test_status_uses_result_snapshot_getter(client, gui_server):
+    gui_server.deps.result_snapshot = lambda: {"updated": 7}
+
+    body = client.get(f"{gui_server.url}/api/status", timeout=5).json()
+
+    assert body["last_result"] == {"updated": 7}
+
+
+def test_result_snapshot_returns_isolated_copy():
+    main.last_result.clear()
+    main.last_result.update({"updated": 1})
+
+    snapshot = main.result_snapshot()
+
+    assert snapshot == {"updated": 1}
+    snapshot["updated"] = 2
+    assert main.last_result["updated"] == 1
 
 
 def test_logs_route_tail_shape(client, gui_server):
@@ -261,6 +295,46 @@ def test_allowed_hosts_accepted_with_port(client, gui_server, host):
     assert response.status_code == 200
 
 
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "[::1]"])
+def test_allowed_hosts_accepted_without_port(client, gui_server, host):
+    response = client.get(
+        f"{gui_server.url}/api/status",
+        headers={"Host": host},
+        timeout=5,
+    )
+
+    assert response.status_code == 200
+
+
+def test_missing_host_is_rejected(gui_server):
+    port = int(gui_server.url.rsplit(":", 1)[1])
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.putrequest("GET", "/api/status", skip_host=True)
+        connection.endheaders()
+        response = connection.getresponse()
+        body = response.read()
+    finally:
+        connection.close()
+
+    assert response.status == 421
+    assert b"misdirected request" in body
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["[::1]evil", "[::1]:8081.evil", "[::1]:80evil", "[::1]:", "[::1]:x"],
+)
+def test_malformed_bracketed_hosts_are_rejected(client, gui_server, host):
+    response = client.get(
+        f"{gui_server.url}/api/status",
+        headers={"Host": host},
+        timeout=5,
+    )
+
+    assert response.status_code == 421
+
+
 def test_missing_dist_returns_503_with_build_hint(client, gui_server):
     gui_server.deps.dist_dir = "/nonexistent"
 
@@ -301,11 +375,17 @@ def test_unknown_api_path_returns_404_json(client, gui_server):
     assert response.headers["Content-Type"] == "application/json"
 
 
-def test_unsupported_method_returns_405(client, gui_server):
-    response = client.post(f"{gui_server.url}/api/status", timeout=5)
+def test_unsupported_method_returns_405_and_closes(client, gui_server):
+    response = client.post(
+        f"{gui_server.url}/api/status",
+        data=b'{"force": true}',
+        timeout=5,
+    )
 
     assert response.status_code == 405
     assert response.headers["Allow"] == "GET"
+    # the request body was not read, so the connection must not be reused
+    assert response.headers["Connection"].lower() == "close"
 
 
 def test_static_paths_cannot_escape_dist(client, gui_server, tmp_path):
@@ -317,6 +397,22 @@ def test_static_paths_cannot_escape_dist(client, gui_server, tmp_path):
 
     assert response.status_code == 200
     assert "outside" not in response.text
+
+
+def test_symlink_inside_dist_cannot_serve_outside(client, gui_server, tmp_path):
+    outside = tmp_path.parent / "outside-secret.txt"
+    outside.write_text("outside-secret")
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<div id=root>")
+    (dist / "link.txt").symlink_to(outside)
+    gui_server.deps.dist_dir = str(dist)
+
+    response = client.get(f"{gui_server.url}/link.txt", timeout=5)
+
+    assert response.status_code == 200
+    assert "outside-secret" not in response.text
+    assert "id=root" in response.text
 
 
 def test_settings_snapshot_reads_config(monkeypatch):
