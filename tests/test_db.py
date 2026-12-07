@@ -1,0 +1,85 @@
+"""Tests for app.db: schema creation, migration and aggregates."""
+
+import sqlite3
+from datetime import datetime, timezone
+
+from app import config, db
+
+from tests.support import fetch_all
+
+
+def test_init_db_creates_posters_table(db_path):
+    conn = db.init_db()
+    conn.close()
+    cols = [r[1] for r in fetch_all(db_path, "PRAGMA table_info(posters)")]
+    assert cols == ["item_id", "imdb_id", "image_tag", "source_etag", "updated_at"]
+
+
+def test_init_db_migrates_legacy_table_without_source_etag(db_path):
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE posters (item_id TEXT PRIMARY KEY, imdb_id TEXT, "
+        "image_tag TEXT, updated_at TEXT)"
+    )
+    conn.commit()
+    conn.close()
+    db.init_db().close()
+    assert "source_etag" in [
+        r[1] for r in fetch_all(db_path, "PRAGMA table_info(posters)")
+    ]
+
+
+def test_save_poster_upserts_single_row(db_path):
+    conn = db.init_db()
+    db.save_poster(conn, "a", "tt1", "tag1", '"e1"')
+    db.save_poster(conn, "a", "tt1", "tag2", '"e2"')
+    conn.close()
+    rows = fetch_all(db_path, "SELECT item_id, image_tag, source_etag FROM posters")
+    assert rows == [("a", "tag2", '"e2"')]
+
+
+def test_save_poster_refreshes_updated_at(db_path, monkeypatch):
+    class StubDatetime:
+        _values = iter(
+            [
+                datetime(2020, 1, 1, tzinfo=timezone.utc),
+                datetime(2021, 1, 1, tzinfo=timezone.utc),
+            ]
+        )
+
+        @classmethod
+        def now(cls, tz=None):
+            return next(cls._values)
+
+    monkeypatch.setattr(db, "datetime", StubDatetime)
+    conn = db.init_db()
+    db.save_poster(conn, "a", "tt1", "tag1", None)
+    first = fetch_all(db_path, "SELECT updated_at FROM posters")[0][0]
+    db.save_poster(conn, "a", "tt1", "tag1", None)
+    second = fetch_all(db_path, "SELECT updated_at FROM posters")[0][0]
+    conn.close()
+    assert first == "2020-01-01T00:00:00+00:00"
+    assert second == "2021-01-01T00:00:00+00:00"
+
+
+def test_log_api_request_increments_existing_aggregate(db_path):
+    db.log_api_request("/status", "GET", 200)
+    db.log_api_request("/status", "GET", 200)
+    assert fetch_all(db_path, "SELECT count FROM api_stats") == [(2,)]
+
+
+def test_log_api_request_separates_rows_and_swallows_errors(
+    db_path, tmp_path, monkeypatch
+):
+    db.log_api_request("/status", "GET", 200)
+    db.log_api_request("/status", "POST", 202)
+    db.log_api_request("/status", "GET", 500)
+    assert fetch_all(
+        db_path, "SELECT method, status, count FROM api_stats ORDER BY method, status"
+    ) == [
+        ("GET", 200, 1),
+        ("GET", 500, 1),
+        ("POST", 202, 1),
+    ]
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path))  # a directory, not a file
+    db.log_api_request("/status", "GET", 200)  # must not raise
