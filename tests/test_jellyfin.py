@@ -90,6 +90,8 @@ def test_season_inherits_series_imdb(fake, monkeypatch):
                 "Items": [
                     item("s1", itype="Series", imdb="tt9"),
                     item("se1", itype="Season", series_id="s1"),
+                    item("s2", itype="Series"),
+                    item("se2", itype="Season", series_id="s2"),
                 ]
             },
         )
@@ -97,7 +99,11 @@ def test_season_inherits_series_imdb(fake, monkeypatch):
 
     items = jellyfin.get_media_items()
 
+    # the season of the series with an IMDb id inherits it...
     assert items[1]["ProviderIds"]["Imdb"] == "tt9"
+    # ...while the season of the series without one is left untouched, so a
+    # no-op _attach_series_imdb cannot satisfy this test
+    assert items[3]["ProviderIds"] == {}
 
 
 def test_season_without_index_number_is_left_alone(fake, monkeypatch):
@@ -164,12 +170,26 @@ def test_season_with_empty_imdb_string_is_left_alone(fake, monkeypatch):
 
 def test_chunks_ids(fake, monkeypatch):
     monkeypatch.setattr(config, "IDS_CHUNK", 100)
-    fake.queue(*[FakeResponse(200, json_data={"Items": []}) for _ in range(3)])
+    fake.queue(
+        FakeResponse(
+            200, json_data={"Items": [{"Id": "id000", "ImageTags": {"Primary": "t0"}}]}
+        ),
+        FakeResponse(
+            200,
+            json_data={"Items": [{"Id": "id100", "ImageTags": {"Primary": "t100"}}]},
+        ),
+        FakeResponse(
+            200,
+            json_data={"Items": [{"Id": "id200", "ImageTags": {"Primary": "t200"}}]},
+        ),
+    )
 
-    jellyfin.fetch_fresh_tags([f"id{i:03d}" for i in range(250)])
+    result = jellyfin.fetch_fresh_tags([f"id{i:03d}" for i in range(250)])
 
     assert len(fake.calls) == 3
     assert len(fake.calls[0]["params"]["Ids"].split(",")) == 100
+    # tags from every chunk must survive the merge, not just the last chunk's
+    assert result == {"id000": "t0", "id100": "t100", "id200": "t200"}
 
 
 def test_failing_chunk_is_skipped(fake, monkeypatch):
@@ -241,6 +261,7 @@ def test_posts_base64_with_token(fake, status):
     fake.queue_post(FakeResponse(status))
 
     assert jellyfin.upload_image("a", b"jpg") is True
+    assert fake.calls[0]["url"].endswith("/Items/a/Images/Primary")
     assert fake.calls[0]["data"] == base64.b64encode(b"jpg").decode()
     assert "Token=" in fake.calls[0]["headers"]["Authorization"]
 
