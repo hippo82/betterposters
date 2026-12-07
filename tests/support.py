@@ -62,3 +62,31 @@ def fetch_all(path, sql, params=()):
         return conn.execute(sql, params).fetchall()
     finally:
         conn.close()
+
+
+class RunEnv:
+    """Recording stand-ins for every collaborator of app.main.run_once.
+
+    The attributes are read at call time, so a test can configure the
+    environment through the ``run_env`` fixture factory in one go.
+    """
+
+    def __init__(self, *, items, fresh_tags, posters, upload_ok=True, fresh_tag=None):
+        self.items = items
+        self.fresh_tags = fresh_tags
+        self.posters = posters
+        self.upload_ok = upload_ok
+        self.fresh_tag = fresh_tag
+        self.calls = {"fetch": [], "upload": [], "fresh_tag": []}
+
+    def fetch_poster(self, imdb_id, etag=None):
+        self.calls["fetch"].append((imdb_id, etag))
+        return self.posters(imdb_id, etag)
+
+    def upload_image(self, item_id, image_bytes):
+        self.calls["upload"].append((item_id, image_bytes))
+        return self.upload_ok
+
+    def get_fresh_tag(self, item_id, previous_tag=None):
+        self.calls["fresh_tag"].append((item_id, previous_tag))
+        return self.fresh_tag

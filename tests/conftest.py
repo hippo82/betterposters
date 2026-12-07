@@ -2,11 +2,18 @@ import types
 
 import pytest
 
-from app import btttr, config, jellyfin
+from app import btttr, config, jellyfin, main
 
-from tests.support import FakeSession
+from tests.support import FakeSession, RunEnv
 
 _CONFIG_KEYS = [k for k in vars(config) if k.isupper()]
+_LAST_RESULT_KEYS = tuple(main.last_result)
+_UNSET = object()
+
+
+def _unexpected_fetch(imdb_id, etag):
+    """Default btttr stub: a test that did not expect a fetch fails loudly."""
+    raise AssertionError(f"unexpected btttr fetch for {imdb_id!r} (etag={etag!r})")
 
 
 @pytest.fixture(autouse=True)
@@ -43,3 +50,49 @@ def reset_btttr_cache():
 def no_sleep(monkeypatch):
     """Keep retry loops (jellyfin.get_fresh_tag) instant in tests."""
     monkeypatch.setattr(jellyfin, "time", types.SimpleNamespace(sleep=lambda s: None))
+
+
+@pytest.fixture(autouse=True)
+def reset_run_state():
+    """Restore app.main's module globals before every test."""
+    main.shutdown_event.clear()
+    main.last_result.clear()
+    main.last_result.update({k: None for k in _LAST_RESULT_KEYS})
+    yield
+    main.shutdown_event.clear()
+
+
+@pytest.fixture
+def run_env(db_path, monkeypatch):
+    """Factory that patches app.main's collaborators and returns a RunEnv.
+
+    Depends on ``db_path`` so ``run_once`` always opens a tmp database. The
+    factory also pins ``RUN_INTERVAL_MINUTES`` because the repository's .env
+    sets 60, which would otherwise leak into every test.
+    """
+
+    def make(
+        *,
+        items=(),
+        fresh_tags=_UNSET,
+        posters=None,
+        upload_ok=True,
+        fresh_tag=None,
+        run_interval_minutes=0,
+    ):
+        env = RunEnv(
+            items=items,
+            fresh_tags={} if fresh_tags is _UNSET else fresh_tags,
+            posters=posters or _unexpected_fetch,
+            upload_ok=upload_ok,
+            fresh_tag=fresh_tag,
+        )
+        monkeypatch.setattr(jellyfin, "get_media_items", lambda: env.items)
+        monkeypatch.setattr(jellyfin, "fetch_fresh_tags", lambda ids: env.fresh_tags)
+        monkeypatch.setattr(jellyfin, "upload_image", env.upload_image)
+        monkeypatch.setattr(jellyfin, "get_fresh_tag", env.get_fresh_tag)
+        monkeypatch.setattr(btttr, "fetch_poster", env.fetch_poster)
+        monkeypatch.setattr(config, "RUN_INTERVAL_MINUTES", run_interval_minutes)
+        return env
+
+    return make
