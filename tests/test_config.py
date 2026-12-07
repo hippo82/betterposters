@@ -60,6 +60,11 @@ def test_update_seasons_falsey_values(monkeypatch, tmp_path, value):
     assert _reload(monkeypatch, tmp_path, UPDATE_SEASONS=value).UPDATE_SEASONS is False
 
 
+@pytest.mark.parametrize("value", ["1", "yes", "TRUE"])
+def test_update_seasons_truthy_values(monkeypatch, tmp_path, value):
+    assert _reload(monkeypatch, tmp_path, UPDATE_SEASONS=value).UPDATE_SEASONS is True
+
+
 def test_server_url_trailing_slash_stripped(monkeypatch, tmp_path):
     assert (
         _reload(monkeypatch, tmp_path, SERVER_URL="https://x/jellyfin/").SERVER_URL

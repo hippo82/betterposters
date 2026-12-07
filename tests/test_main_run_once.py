@@ -8,7 +8,7 @@ outcome: the return code, the recordings, the SQLite rows and last_result.
 import logging
 from datetime import datetime, timezone
 
-from app import config, db, main
+from app import btttr, config, db, main
 
 from tests.support import fetch_all
 
@@ -394,3 +394,24 @@ def test_seasons_only_library_is_a_noop(run_env):
     assert env.calls["fetch"] == []
     assert env.calls["upload"] == []
     assert main.last_result["updated"] == 0
+
+
+def test_run_once_clears_the_source_cache(run_env, monkeypatch):
+    """A cached (imdb_id, etag) result must not survive into the next run.
+
+    The cache is per-run state: a stale 'unchanged' entry would hide a poster
+    that changed at the source between two scheduled runs.
+    """
+    cleared = []
+    real_clear_cache = btttr.clear_cache
+
+    def counting_clear_cache():
+        cleared.append(None)
+        real_clear_cache()
+
+    monkeypatch.setattr(btttr, "clear_cache", counting_clear_cache)
+    run_env(items=[], fresh_tags={})
+
+    assert main.run_once(False) == 0
+
+    assert len(cleared) == 1

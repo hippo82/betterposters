@@ -5,7 +5,7 @@ import pytest
 
 from app import api, btttr, config, jellyfin, main
 
-from tests.support import FakeSession, RunEnv
+from tests.support import RunEnv
 
 _CONFIG_KEYS = [k for k in vars(config) if k.isupper()]
 _LAST_RESULT_KEYS = tuple(main.last_result)
@@ -40,11 +40,6 @@ def db_path(tmp_path, monkeypatch):
     path = str(tmp_path / "test.db")
     monkeypatch.setattr(config, "DB_PATH", path)
     return path
-
-
-@pytest.fixture
-def fake_session():
-    return FakeSession([])
 
 
 @pytest.fixture(autouse=True)

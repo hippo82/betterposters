@@ -4,7 +4,7 @@
 
 **Goal:** Add a network-free pytest suite covering the poster-update decision table, the HTTP API, and the four support modules, plus a CI job that runs it on every push.
 
-**Architecture:** Tests live in `tests/`, one file per application module. No production code changes: the suite patches module attributes (`jellyfin.SESSION`, `btttr._session`, `config.*`) with fakes defined in `tests/conftest.py`. The API is tested over real HTTP against `ThreadingHTTPServer` bound to `127.0.0.1:0`, with a stub `ApiDeps`.
+**Architecture:** Tests live in `tests/`, one file per application module. No production code changes: the suite patches module attributes (`jellyfin.SESSION`, `btttr._session`, `config.*`) with fakes defined in `tests/support.py`. The API is tested over real HTTP against `ThreadingHTTPServer` bound to `127.0.0.1:0`, with a stub `ApiDeps`.
 
 **Tech Stack:** Python 3.13, pytest (plain, no plugins), stdlib `http.server`/`sqlite3`/`urllib`, `requests` (already a runtime dependency) for the API client side, `uv` as the environment manager.
 
@@ -51,7 +51,6 @@
 [pytest]
 testpaths = tests
 pythonpath = .
-addopts = -q
 ```
 
 Add to `pyproject.toml` under `[project]`:
@@ -180,10 +179,15 @@ git add pytest.ini tests/ && git commit -m "test: add pytest harness and db test
 
 - [ ] **Step 1: Write the tests**
 
-Each test chdirs to `tmp_path` (so a real `.env` is not loaded), clears the variables it sets, then reloads the module.
+`chdir` to `tmp_path` alone does not stop the repository `.env` being loaded:
+`find_dotenv()` searches upwards from `app/config.py`, not from the cwd. The
+helper therefore also disables dotenv loading via `PYTHON_DOTENV_DISABLED`
+(honoured by `python-dotenv>=1.2`), clears the variables it sets, then reloads
+the module.
 
 ```python
 def _reload(monkeypatch, tmp_path, **env):
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
     monkeypatch.chdir(tmp_path)
     for key in ("SERVER_URL", "API_KEY", "UPDATE_SEASONS", "RUN_INTERVAL_MINUTES",
                 "CHECK_WORKERS", "API_PORT", "API_TOKEN", "DB_PATH"):
@@ -236,17 +240,21 @@ git add tests/test_config.py && git commit -m "test: cover config parsing and de
 
 **Files:**
 - Create: `tests/test_btttr.py`
-- Modify: `tests/conftest.py` (add `fake_session` fixture and `reset_btttr_cache` autouse fixture)
+- Create: `tests/support.py` (the `FakeResponse`/`FakeSession` fakes)
+- Modify: `tests/conftest.py` (add `reset_btttr_cache` autouse fixture)
 
 **Interfaces:**
 - Consumes: `app.btttr.fetch_poster(imdb_id, etag=None) -> tuple[str, bytes|None, str|None]`, `app.btttr.clear_cache()`, `app.btttr._session()`, `app.config.POSTER_LANG`.
-- Produces: `FakeResponse` and `FakeSession` classes in `conftest.py`, consumed by Tasks 4 and 6 as well:
+- Produces: `FakeResponse` and `FakeSession` classes in `tests/support.py`, consumed by Tasks 4 and 6 as well:
   - `FakeResponse(status_code, content=b"", headers=None, json_data=None)` with attributes `status_code`, `content`, `headers` (dict, `{}` default), `text` (str), and method `json()` returning `json_data`.
   - `FakeSession(responses)` — `responses` is a list consumed in order by `get`; `post` consumes `post_responses`; both append `{"method", "url", "headers", "params", "data"}` to `self.calls` and return the next item. Empty queue raises `AssertionError("unexpected request …")`.
 
-- [ ] **Step 1: Extend `tests/conftest.py`**
+- [ ] **Step 1: Add the fakes and the cache-reset fixture**
 
-Append the two fake classes, a `fake_session` fixture returning a `FakeSession([])`, and:
+Create `tests/support.py` with the two fake classes and append the cache-reset
+fixture to `tests/conftest.py`. The fakes live in `tests/support.py` because
+pytest loads `conftest.py` twice — once as a plugin and once as a module — so
+classes defined there can be imported under two identities:
 
 ```python
 @pytest.fixture(autouse=True)
@@ -282,7 +290,7 @@ Run: `uv run --no-sync pytest -q tests/test_btttr.py` → `9 passed` (one parame
 - [ ] **Step 4: Commit**
 
 ```bash
-git add tests/conftest.py tests/test_btttr.py && git commit -m "test: cover btttr conditional GET and cache"
+git add tests/support.py tests/conftest.py tests/test_btttr.py && git commit -m "test: cover btttr conditional GET and cache"
 ```
 
 ---
@@ -623,3 +631,18 @@ empty `Imdb` string (Task 5), seasons-only library (Task 5), 200 without `ETag` 
 - Run `uv run --no-sync pytest -q` after every task; a task is not done until the cumulative count matches the number stated in it.
 - Any test that fails on first run means either a wrong assumption or a real defect in `app/`. Stop and report, do not "fix" the app.
 - Do not commit `pyproject.toml` (gitignored) and do not push the branch.
+
+---
+
+## Deviations during execution
+
+- Task 1: `pytest.ini` has no `addopts = -q`. It was removed so the `-q` already
+  present in the verification commands is not doubled.
+- Task 2: `chdir` to `tmp_path` does not prevent the repository `.env` being
+  loaded — `find_dotenv()` searches upwards from `app/config.py`. The helper
+  sets `PYTHON_DOTENV_DISABLED=1`, honoured by `python-dotenv>=1.2`.
+- Task 3: `FakeResponse` and `FakeSession` live in `tests/support.py`, not
+  `conftest.py`. pytest loads `conftest.py` twice (plugin and module), which
+  produced the Task 3 finding; the fakes are imported from a single module.
+- Test counts were corrected during execution: Task 5 → 22, Task 6 → 23,
+  cumulative total 86.

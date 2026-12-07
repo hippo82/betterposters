@@ -1,7 +1,7 @@
 """Tests for app.db: schema creation, migration and aggregates."""
 
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime
 
 from app import config, db
 
@@ -40,16 +40,13 @@ def test_save_poster_upserts_single_row(db_path):
 
 def test_save_poster_refreshes_updated_at(db_path, monkeypatch):
     class StubDatetime:
-        _values = iter(
-            [
-                datetime(2020, 1, 1, tzinfo=timezone.utc),
-                datetime(2021, 1, 1, tzinfo=timezone.utc),
-            ]
-        )
+        _dates = iter([(2020, 1, 1), (2021, 1, 1)])
 
         @classmethod
         def now(cls, tz=None):
-            return next(cls._values)
+            # Honour tz: a naive datetime.now() call must produce a value
+            # without an offset, which the ISO assertion below then rejects.
+            return datetime(*next(cls._dates), tzinfo=tz)
 
     monkeypatch.setattr(db, "datetime", StubDatetime)
     conn = db.init_db()
