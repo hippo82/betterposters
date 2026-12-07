@@ -117,6 +117,24 @@ def reset_run_state():
 
 
 @pytest.fixture
+def report_progress(monkeypatch):
+    """Record every dict published to main.progress, in assignment order.
+
+    run_once publishes through main._publish_progress, so wrapping that helper
+    captures each atomic rebind without touching the helper's own logic.
+    """
+    values = []
+    real_publish = main._publish_progress
+
+    def recording_publish(**fields):
+        real_publish(**fields)
+        values.append(main.progress)
+
+    monkeypatch.setattr(main, "_publish_progress", recording_publish)
+    return types.SimpleNamespace(values=values)
+
+
+@pytest.fixture
 def run_env(db_path, monkeypatch):
     """Factory that patches app.main's collaborators and returns a RunEnv.
 

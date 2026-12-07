@@ -28,7 +28,7 @@ import signal
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 from . import btttr, config, db, jellyfin
@@ -74,6 +74,27 @@ def _log_item_error(item, imdb_id, reason):
     )
 
 
+progress = {
+    "running": False,
+    "phase": None,
+    "total": 0,
+    "processed": 0,
+    "started_at": None,
+    "reason": None,
+}
+
+
+def _publish_progress(**fields):
+    """Replace the progress snapshot atomically.
+
+    Readers (the GUI's /api/status) get either the old dict or the new one,
+    never a half-written value: this rebinds the module global instead of
+    mutating a shared dict in place.
+    """
+    global progress
+    progress = {**progress, **fields}
+
+
 last_result = {
     "updated": None,
     "skipped": None,
@@ -112,6 +133,79 @@ def _publish_result(updated, skipped, failed, started, by_type=None):
     })
 
 
+def update_item(
+    conn,
+    item,
+    imdb_id,
+    db_tag,
+    db_etag,
+    status,
+    data,
+    new_etag,
+    current_tag,
+    force=False,
+) -> str:
+    """Apply the update decision table to one already-checked item.
+
+    Returns ``"updated"``, ``"skipped"`` or ``"error"``. Failures are logged
+    and recorded on the item's row before the caller bumps its counters.
+    """
+    item_id = item.get("Id")
+    itype = item.get("Type") or "unknown"
+
+    def fail(reason):
+        _log_item_error(item, imdb_id, reason)
+        db.mark_error(conn, item_id, reason)
+        return "error"
+
+    if force:
+        if status == "changed" and jellyfin.upload_image(item_id, data):
+            db.save_poster(
+                conn,
+                item_id,
+                imdb_id,
+                jellyfin.get_fresh_tag(item_id, current_tag) or current_tag,
+                new_etag or db_etag,
+            )
+            return "updated"
+        return fail(f"force upload failed (source status: {status})")
+
+    if status == "error":
+        if itype == "Season":
+            # a season reuses its series poster; a missing/broken source
+            # poster is reported once for the series, not per season
+            return "skipped"
+        return fail("btttr.cc source returned an error")
+
+    if status == "unchanged":
+        if db_tag == current_tag:
+            return "skipped"
+        # Jellyfin replaced the poster -> restore the current btttr version
+        status2, data2, _ = btttr.fetch_poster(imdb_id, None)
+        if status2 == "changed" and jellyfin.upload_image(item_id, data2):
+            db.save_poster(
+                conn,
+                item_id,
+                imdb_id,
+                jellyfin.get_fresh_tag(item_id, current_tag) or current_tag,
+                db_etag,
+            )
+            return "updated"
+        return fail(f"restore upload failed (source status: {status2})")
+
+    # source changed (ratings / popularity) or new item -> upload
+    if jellyfin.upload_image(item_id, data):
+        db.save_poster(
+            conn,
+            item_id,
+            imdb_id,
+            jellyfin.get_fresh_tag(item_id, current_tag) or current_tag,
+            new_etag or db_etag,
+        )
+        return "updated"
+    return fail("upload failed")
+
+
 def run_once(force, reason="scheduled"):
     _setup_logging()
     btttr.clear_cache()
@@ -124,6 +218,7 @@ def run_once(force, reason="scheduled"):
         print("Jellyfin library unreachable — skipping run (no pruning).")
         conn.close()
         _publish_result(0, 0, 1, started)
+        _publish_progress(running=False, phase=None)
         return 1
 
     fresh_tags = jellyfin.fetch_fresh_tags([item.get("Id") for item in items])
@@ -132,7 +227,13 @@ def run_once(force, reason="scheduled"):
         print("Jellyfin tag fetch failed — skipping run (no pruning).")
         conn.close()
         _publish_result(0, 0, 1, started)
+        _publish_progress(running=False, phase=None)
         return 1
+
+    # Record name/type for the whole library before reading the existing state,
+    # so an item whose very first source fetch fails still has a row for the
+    # GUI to list and retry.
+    db.upsert_items(conn, items)
 
     rows = {
         item_id: (tag, etag)
@@ -159,18 +260,36 @@ def run_once(force, reason="scheduled"):
             status, data, etag = btttr.fetch_poster(imdb_id, db_etag)
         return item, imdb_id, db_tag, db_etag, status, data, etag
 
+    _publish_progress(
+        running=True,
+        phase="checking",
+        total=len(tasks),
+        processed=0,
+        started_at=datetime.now(timezone.utc).isoformat(),
+        reason=reason,
+    )
+
+    results = []
+    processed = 0
     with ThreadPoolExecutor(max_workers=config.CHECK_WORKERS) as pool:
-        results = list(pool.map(check, tasks))
+        futures = [pool.submit(check, task) for task in tasks]
+        for future in as_completed(futures):
+            results.append(future.result())
+            processed += 1
+            _publish_progress(processed=processed)
 
     # --- phase 2: sequential processing (uploads + DB writes) ---
+    processed = 0
+    _publish_progress(phase="uploading", total=len(results), processed=processed)
     by_type = {
         "Movie": {"updated": 0, "skipped": 0, "errors": 0},
         "Series": {"updated": 0, "skipped": 0, "errors": 0},
     }
     updated = skipped = failed = 0
 
-    def bump(itype, key):
+    def bump(itype, outcome):
         nonlocal updated, skipped, failed
+        key = "errors" if outcome == "error" else outcome
         by_type.setdefault(itype, {"updated": 0, "skipped": 0, "errors": 0})[key] += 1
         if key == "updated":
             updated += 1
@@ -179,62 +298,27 @@ def run_once(force, reason="scheduled"):
         else:
             failed += 1
 
-    for item, imdb_id, db_tag, db_etag, status, data, new_etag in results:
+    for result in results:
         if shutdown_event.is_set():
             print("Shutdown requested, stopping between items.")
             break
-        item_id = item.get("Id")
-        current_tag = fresh_tags.get(item_id)
-        itype = item.get("Type") or "unknown"
-
-        if force:
-            if status == "changed" and jellyfin.upload_image(item_id, data):
-                db.save_poster(conn, item_id, imdb_id,
-                               jellyfin.get_fresh_tag(item_id, current_tag) or current_tag,
-                               new_etag or db_etag)
-                bump(itype, "updated")
-            else:
-                _log_item_error(item, imdb_id,
-                                f"force upload failed (source status: {status})")
-                bump(itype, "errors")
-            continue
-
-        if status == "error":
-            if itype == "Season":
-                # a season reuses its series poster; a missing/broken source
-                # poster is reported once for the series, not per season
-                bump(itype, "skipped")
-            else:
-                _log_item_error(item, imdb_id, "btttr.cc source returned an error")
-                bump(itype, "errors")
-            continue
-
-        if status == "unchanged":
-            if db_tag == current_tag:
-                bump(itype, "skipped")
-                continue
-            # Jellyfin replaced the poster -> restore the current btttr version
-            status2, data2, _ = btttr.fetch_poster(imdb_id, None)
-            if status2 == "changed" and jellyfin.upload_image(item_id, data2):
-                db.save_poster(conn, item_id, imdb_id,
-                               jellyfin.get_fresh_tag(item_id, current_tag) or current_tag,
-                               db_etag)
-                bump(itype, "updated")
-            else:
-                _log_item_error(item, imdb_id,
-                                f"restore upload failed (source status: {status2})")
-                bump(itype, "errors")
-            continue
-
-        # source changed (ratings / popularity) or new item -> upload
-        if jellyfin.upload_image(item_id, data):
-            db.save_poster(conn, item_id, imdb_id,
-                           jellyfin.get_fresh_tag(item_id, current_tag) or current_tag,
-                           new_etag or db_etag)
-            bump(itype, "updated")
-        else:
-            _log_item_error(item, imdb_id, "upload failed")
-            bump(itype, "errors")
+        item, imdb_id, db_tag, db_etag, status, data, new_etag = result
+        current_tag = fresh_tags.get(item.get("Id"))
+        outcome = update_item(
+            conn,
+            item,
+            imdb_id,
+            db_tag,
+            db_etag,
+            status,
+            data,
+            new_etag,
+            current_tag,
+            force=force,
+        )
+        bump(item.get("Type") or "unknown", outcome)
+        processed += 1
+        _publish_progress(processed=processed)
 
     # --- prune DB rows for items no longer in the library ---
     known_ids = {item.get("Id") for item in items}
@@ -250,6 +334,9 @@ def run_once(force, reason="scheduled"):
     print(f"Summary: updated {updated}, skipped {skipped}, errors {failed}.")
     print(f"Update finished ({reason}).")
     _publish_result(updated, skipped, failed, started, by_type)
+    _publish_progress(
+        running=False, phase=None, total=len(results), processed=len(results)
+    )
     return failed
 
 
