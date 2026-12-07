@@ -6,8 +6,8 @@ The operator tails two kinds of output: ``logging`` records and the plain
 
 * :class:`_LogRecordHandler` captures every record reaching the root logger,
 * :class:`_Tee` wraps ``sys.stdout``/``sys.stderr``, writes everything through
-  unchanged and appends each completed line as ``INFO`` from ``stdout`` /
-  ``stderr``.
+  unchanged and appends each completed line from ``stdout`` as ``INFO`` and
+  from ``stderr`` as ``ERROR`` (so a warning/error filter keeps tracebacks).
 
 Both feeds are best effort: a failure inside the buffer is swallowed so the
 application and the terminal keep working.
@@ -24,8 +24,16 @@ from types import TracebackType
 from typing import Any, TextIO
 
 DEFAULT_MAXLEN = 2000
+# A stream that never emits a newline must not grow without bound. On overflow
+# the oldest half of the partial line is dropped (see _Tee._buffer_text).
+MAX_PENDING_CHARS = 64 * 1024
 
 Entry = dict[str, Any]
+
+# install() is process-wide: a second call returns the live handle rather than
+# nesting a second tee chain (which would buffer every line twice).
+_LIVE_LOCK = threading.Lock()
+_live_handle: InstallHandle | None = None
 
 
 def _isoformat(created: datetime | float | int | None) -> str:
@@ -100,8 +108,10 @@ class LogBuffer:
     ) -> tuple[list[Entry], bool]:
         """Return the entries newer than ``after_id`` and a truncation flag.
 
-        ``truncated`` is True when ``after_id`` predates the oldest entry still
-        retained, i.e. the caller missed entries the ring buffer has dropped.
+        ``truncated`` is True when entries the caller asked for were dropped
+        from the ring, or when the level filter left more than ``limit``
+        matches and only the newest ``limit`` are returned. Ids are contiguous,
+        so "dropped after ``after_id``" is exactly ``after_id < oldest - 1``.
         With more than ``limit`` matches the newest ``limit`` are returned, so
         the view shows the current tail; raising ``limit`` is the caller's way
         to page further back.
@@ -110,31 +120,67 @@ class LogBuffer:
             oldest_id = self._entries[0]["id"] if self._entries else None
             entries = [dict(entry) for entry in self._entries if entry["id"] > after_id]
 
-        truncated = oldest_id is not None and after_id < oldest_id
+        truncated = oldest_id is not None and after_id < oldest_id - 1
         if level is not None:
             wanted = level.upper()
             entries = [e for e in entries if str(e["level"]).upper() == wanted]
         if limit is not None and len(entries) > limit:
+            truncated = True
             entries = entries[-limit:] if limit > 0 else []
         return entries, truncated
+
+
+class _ReentryGuard:
+    """A per-thread "we are inside the buffer" flag shared by all feeds.
+
+    ``logging.Handler.emit`` and ``_Tee.write`` both call ``LogBuffer.add``; an
+    ``add`` implementation may log or print, which would re-enter one of them.
+    While the flag is set the nested event is dropped from the buffer: a
+    nested ``emit`` returns immediately and a nested ``write`` only mirrors to
+    the original stream. The flag is thread-local, so other threads keep
+    buffering their own events normally.
+    """
+
+    def __init__(self) -> None:
+        self._local = threading.local()
+
+    def busy(self) -> bool:
+        return getattr(self._local, "depth", 0) > 0
+
+    def __enter__(self) -> None:
+        self._local.depth = getattr(self._local, "depth", 0) + 1
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self._local.depth -= 1
 
 
 class _LogRecordHandler(logging.Handler):
     """Route ``logging`` records into a :class:`LogBuffer`."""
 
-    def __init__(self, buffer: LogBuffer) -> None:
+    def __init__(self, buffer: LogBuffer, guard: _ReentryGuard) -> None:
         # NOTSET so the logger hierarchy's own level decides what reaches us.
         super().__init__(level=logging.NOTSET)
         self._buffer = buffer
+        self._guard = guard
 
     def emit(self, record: logging.LogRecord) -> None:
+        if self._guard.busy():
+            # Logged from inside add (or from a write) on this thread: drop it
+            # instead of feeding the buffer back into itself.
+            return
         try:
-            self._buffer.add(
-                record.levelname,
-                record.name,
-                record.getMessage(),
-                record.created,
-            )
+            with self._guard:
+                self._buffer.add(
+                    record.levelname,
+                    record.name,
+                    record.getMessage(),
+                    record.created,
+                )
         except Exception:  # noqa: BLE001 - a broken buffer must not break logging
             pass
 
@@ -144,45 +190,56 @@ class _Tee:
 
     Every write passes through to the original stream unchanged. Completed
     lines are added to the buffer; an incomplete line is held per stream until
-    its newline arrives or :meth:`flush_remainder` is called.
+    its newline arrives or :meth:`flush_remainder` is called. Lines from
+    stderr are filed as ``ERROR`` so a warning/error filter keeps tracebacks.
 
     Re-entrancy: ``add`` may itself write to a tee'd stream (for example a
-    logging handler that prints). A per-thread flag marks "already inside this
-    tee", so the nested write is passed through without being buffered; that
-    breaks the self-feed cycle while keeping the guard thread-local, so another
-    thread is never blocked from buffering its own lines.
+    logging handler that prints). The :class:`_ReentryGuard` shared with the
+    logging handler marks "already inside the buffer", so the nested write is
+    passed through without being buffered; the guard is thread-local, so
+    another thread is never blocked from buffering its own lines.
     """
 
-    def __init__(self, stream: TextIO, buffer: LogBuffer, stream_name: str) -> None:
+    def __init__(
+        self,
+        stream: TextIO,
+        buffer: LogBuffer,
+        stream_name: str,
+        guard: _ReentryGuard,
+    ) -> None:
         self._stream = stream
         self._buffer = buffer
         self._stream_name = stream_name
+        self._line_level = "ERROR" if stream_name == "stderr" else "INFO"
+        self._guard = guard
         self._pending = ""
         self._lock = threading.Lock()
-        self._local = threading.local()
 
     def write(self, text: str) -> int:
-        if getattr(self._local, "active", False):
+        if self._guard.busy():
             # Called from inside LogBuffer.add on this thread: mirror only.
             return self._stream.write(text)
 
-        self._local.active = True
-        try:
+        with self._guard:
             written = self._stream.write(text)
             try:
-                with self._lock:
-                    self._buffer_text(text)
+                self._buffer_text(text)
             except Exception:  # noqa: BLE001 - the buffer must never break print()
                 pass
             return written
-        finally:
-            self._local.active = False
 
     def _buffer_text(self, text: str) -> None:
-        data = self._pending + text
-        *lines, self._pending = data.split("\n")
+        # Hold the lock only to reassemble the partial line: add() runs with
+        # the lock released so a slow buffer cannot stall every print().
+        with self._lock:
+            data = self._pending + text
+            *lines, self._pending = data.split("\n")
+            while len(self._pending) > MAX_PENDING_CHARS:
+                self._pending = self._pending[len(self._pending) // 2 :]
         for line in lines:
-            self._buffer.add("INFO", self._stream_name, line.removesuffix("\r"), None)
+            self._buffer.add(
+                self._line_level, self._stream_name, line.removesuffix("\r"), None
+            )
 
     def flush_remainder(self) -> None:
         """Buffer a trailing line that never received its newline."""
@@ -192,7 +249,7 @@ class _Tee:
             return
         try:
             self._buffer.add(
-                "INFO", self._stream_name, pending.removesuffix("\r"), None
+                self._line_level, self._stream_name, pending.removesuffix("\r"), None
             )
         except Exception:  # noqa: BLE001 - removal must not raise either
             pass
@@ -244,6 +301,7 @@ class InstallHandle:
             sys.stdout = self._stdout_tee._stream
         if sys.stderr is self._stderr_tee:
             sys.stderr = self._stderr_tee._stream
+        _clear_live(self)
         self._stdout_tee.flush_remainder()
         self._stderr_tee.flush_remainder()
 
@@ -259,14 +317,34 @@ class InstallHandle:
         self.remove()
 
 
+def _clear_live(handle: InstallHandle) -> None:
+    """Forget ``handle`` as the live install, if it still is."""
+    global _live_handle
+    with _LIVE_LOCK:
+        if _live_handle is handle:
+            _live_handle = None
+
+
 def install(buffer: LogBuffer) -> InstallHandle:
-    """Capture root-logger records and stdout/stderr lines into ``buffer``."""
-    handler = _LogRecordHandler(buffer)
-    logging.getLogger().addHandler(handler)
+    """Capture root-logger records and stdout/stderr lines into ``buffer``.
 
-    stdout_tee = _Tee(sys.stdout, buffer, "stdout")
-    stderr_tee = _Tee(sys.stderr, buffer, "stderr")
-    sys.stdout = stdout_tee
-    sys.stderr = stderr_tee
+    Idempotent: while an install is live this returns the live handle instead
+    of wrapping another tee around the current streams, which would buffer
+    every line twice. Call ``remove()`` before installing a different buffer.
+    """
+    global _live_handle
+    with _LIVE_LOCK:
+        if _live_handle is not None:
+            return _live_handle
 
-    return InstallHandle(handler, stdout_tee, stderr_tee)
+        guard = _ReentryGuard()
+        handler = _LogRecordHandler(buffer, guard)
+        logging.getLogger().addHandler(handler)
+
+        stdout_tee = _Tee(sys.stdout, buffer, "stdout", guard)
+        stderr_tee = _Tee(sys.stderr, buffer, "stderr", guard)
+        sys.stdout = stdout_tee
+        sys.stderr = stderr_tee
+
+        _live_handle = InstallHandle(handler, stdout_tee, stderr_tee)
+        return _live_handle
