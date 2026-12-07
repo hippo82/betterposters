@@ -167,7 +167,26 @@ Cloudflare; `/health` stays loopback-only for the Docker healthcheck.
 | `docker-compose.yml`            | Run container (pulls public image from GHCR)       |
 | `docker-compose.inline.yml`     | Standalone compose with inline parameters          |
 | `.github/workflows/docker.yml`  | Builds & pushes the image to GHCR on every push    |
+| `.github/workflows/tests.yml`   | Runs the test suite on push and pull request       |
 | `.env.example`                  | Template for `.env`                                |
+
+## Tests
+
+The suite runs offline (no Jellyfin or btttr.cc access required). From a fresh
+clone, which has no virtual environment and no published project manifest:
+
+```bash
+uv venv
+uv pip install pytest requests python-dotenv
+uv run --no-sync pytest -q
+```
+
+On a fresh clone `--no-sync` is harmless — there is no project environment to
+sync. It is passed so that running from a directory that holds the local,
+gitignored `pyproject.toml` avoids a resolve/sync against that manifest, which
+needs the registry and can rewrite the venv. CI
+(`.github/workflows/tests.yml`) runs `pip install pytest requests python-dotenv`
+followed by `pytest -q` on every push and pull request.
 
 ## Acknowledgments
 

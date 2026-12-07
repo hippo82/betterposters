@@ -1,0 +1,152 @@
+import threading
+import types
+
+import pytest
+
+from app import api, btttr, config, jellyfin, main
+
+from tests.support import RunEnv
+
+_CONFIG_KEYS = [k for k in vars(config) if k.isupper()]
+_LAST_RESULT_KEYS = tuple(main.last_result)
+_UNSET = object()
+
+# app.api writes one row per request via db.log_api_request; the api_state
+# fixture replaces it with this recorder so the repository database stays clean.
+# The event is set *after* the call is recorded, giving tests a happens-before
+# edge from a request to its log entry (and a bounded absence check for health).
+API_LOG_CALLS = []
+API_LOGGED = threading.Event()
+
+
+def _unexpected_fetch(imdb_id, etag):
+    """Default btttr stub: a test that did not expect a fetch fails loudly."""
+    raise AssertionError(f"unexpected btttr fetch for {imdb_id!r} (etag={etag!r})")
+
+
+@pytest.fixture(autouse=True)
+def reset_config():
+    """Snapshot and restore every upper-case config attribute."""
+    saved = {k: getattr(config, k) for k in _CONFIG_KEYS}
+    yield
+    for key in [k for k in vars(config) if k.isupper() and k not in saved]:
+        delattr(config, key)
+    for k, v in saved.items():
+        setattr(config, k, v)
+
+
+@pytest.fixture
+def db_path(tmp_path, monkeypatch):
+    path = str(tmp_path / "test.db")
+    monkeypatch.setattr(config, "DB_PATH", path)
+    return path
+
+
+@pytest.fixture(autouse=True)
+def api_state(monkeypatch):
+    """Reset app.api's module-level state and redirect its request logging.
+
+    app.api keeps rate-limit and auth-failure counters in module globals and
+    calls db.log_api_request for every non-health request. Without this the
+    counters leak between tests and /status writes to the repository database.
+    """
+    API_LOG_CALLS.clear()
+    API_LOGGED.clear()
+    for store in (
+        api._auth_failures,
+        api._refresh_hits,
+        api._status_hits,
+        api._refresh_global,
+    ):
+        store.clear()
+
+    # Patch the name api.db, not db.log_api_request: app.db is the same module
+    # object, so patching the attribute would break tests that exercise the
+    # real db.log_api_request.
+    def record_api_request(**kwargs):
+        API_LOG_CALLS.append(kwargs)
+        API_LOGGED.set()
+
+    monkeypatch.setattr(
+        api,
+        "db",
+        types.SimpleNamespace(log_api_request=record_api_request),
+    )
+    monkeypatch.setattr(config, "API_TOKEN", "secret")
+    monkeypatch.setattr(config, "API_RATE_LIMIT", 100)
+    monkeypatch.setattr(config, "API_GLOBAL_REFRESH_LIMIT", 100)
+    monkeypatch.setattr(config, "API_STATUS_RATE_LIMIT", 100)
+    monkeypatch.setattr(config, "AUTH_FAIL_LIMIT", 5)
+    # pinned so the lockout Retry-After value does not depend on a local .env
+    monkeypatch.setattr(config, "AUTH_LOCKOUT_MINUTES", 10)
+
+
+@pytest.fixture
+def api_log_calls():
+    """The kwargs recorded for each api request instead of a database write."""
+    return API_LOG_CALLS
+
+
+@pytest.fixture
+def api_logged():
+    """Event set after a request's kwargs have been appended to API_LOG_CALLS."""
+    return API_LOGGED
+
+
+@pytest.fixture(autouse=True)
+def reset_btttr_cache():
+    btttr.clear_cache()
+    yield
+    btttr.clear_cache()
+
+
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch):
+    """Keep retry loops (jellyfin.get_fresh_tag) instant in tests."""
+    monkeypatch.setattr(jellyfin, "time", types.SimpleNamespace(sleep=lambda s: None))
+
+
+@pytest.fixture(autouse=True)
+def reset_run_state():
+    """Restore app.main's module globals before every test."""
+    main.shutdown_event.clear()
+    main.last_result.clear()
+    main.last_result.update({k: None for k in _LAST_RESULT_KEYS})
+    yield
+    main.shutdown_event.clear()
+
+
+@pytest.fixture
+def run_env(db_path, monkeypatch):
+    """Factory that patches app.main's collaborators and returns a RunEnv.
+
+    Depends on ``db_path`` so ``run_once`` always opens a tmp database. The
+    factory also pins ``RUN_INTERVAL_MINUTES`` because the repository's .env
+    sets 60, which would otherwise leak into every test.
+    """
+
+    def make(
+        *,
+        items=(),
+        fresh_tags=_UNSET,
+        posters=None,
+        upload_ok=True,
+        fresh_tag=None,
+        run_interval_minutes=0,
+    ):
+        env = RunEnv(
+            items=items,
+            fresh_tags={} if fresh_tags is _UNSET else fresh_tags,
+            posters=posters or _unexpected_fetch,
+            upload_ok=upload_ok,
+            fresh_tag=fresh_tag,
+        )
+        monkeypatch.setattr(jellyfin, "get_media_items", lambda: env.items)
+        monkeypatch.setattr(jellyfin, "fetch_fresh_tags", lambda ids: env.fresh_tags)
+        monkeypatch.setattr(jellyfin, "upload_image", env.upload_image)
+        monkeypatch.setattr(jellyfin, "get_fresh_tag", env.get_fresh_tag)
+        monkeypatch.setattr(btttr, "fetch_poster", env.fetch_poster)
+        monkeypatch.setattr(config, "RUN_INTERVAL_MINUTES", run_interval_minutes)
+        return env
+
+    return make
