@@ -12,7 +12,17 @@ def test_init_db_creates_posters_table(db_path):
     conn = db.init_db()
     conn.close()
     cols = [r[1] for r in fetch_all(db_path, "PRAGMA table_info(posters)")]
-    assert cols == ["item_id", "imdb_id", "image_tag", "source_etag", "updated_at"]
+    assert cols == [
+        "item_id",
+        "imdb_id",
+        "image_tag",
+        "source_etag",
+        "updated_at",
+        "name",
+        "type",
+        "last_error",
+        "error_at",
+    ]
 
 
 def test_init_db_migrates_legacy_table_without_source_etag(db_path):
@@ -80,3 +90,78 @@ def test_log_api_request_separates_rows_and_swallows_errors(
     ]
     monkeypatch.setattr(config, "DB_PATH", str(tmp_path))  # a directory, not a file
     db.log_api_request("/status", "GET", 200)  # must not raise
+
+
+def test_init_db_adds_metadata_columns(db_path):
+    db.init_db().close()
+    cols = [r[1] for r in fetch_all(db_path, "PRAGMA table_info(posters)")]
+    assert {"name", "type", "last_error", "error_at"} <= set(cols)
+
+
+def test_upsert_items_inserts_metadata_and_preserves_state(db_path):
+    conn = db.init_db()
+    db.save_poster(conn, "a", "tt1", "tag1", '"e1"')
+    db.upsert_items(
+        conn,
+        [
+            {
+                "Id": "a",
+                "Name": "Alien",
+                "Type": "Movie",
+                "ProviderIds": {"Imdb": "tt1"},
+            },
+            {"Id": "b", "Name": "Babe", "Type": "Movie", "ProviderIds": {}},
+        ],
+    )
+    rows = fetch_all(
+        db_path,
+        "SELECT item_id, name, type, imdb_id, image_tag, source_etag "
+        "FROM posters ORDER BY item_id",
+    )
+    assert rows == [
+        ("a", "Alien", "Movie", "tt1", "tag1", '"e1"'),
+        ("b", "Babe", "Movie", None, None, None),
+    ]
+
+
+def test_mark_error_and_save_poster_clear_it(db_path):
+    conn = db.init_db()
+    db.upsert_items(
+        conn, [{"Id": "a", "Name": "A", "Type": "Movie", "ProviderIds": {}}]
+    )
+    db.mark_error(conn, "a", "btttr.cc source returned an error")
+    err, at = fetch_all(db_path, "SELECT last_error, error_at FROM posters")[0]
+    assert err == "btttr.cc source returned an error" and at.endswith("+00:00")
+    db.save_poster(conn, "a", None, "tag", None, name="A", type="Movie")
+    assert fetch_all(db_path, "SELECT last_error, error_at FROM posters")[0] == (
+        None,
+        None,
+    )
+
+
+def test_list_items_filters_and_paginates(db_path):
+    conn = db.init_db()
+    db.upsert_items(
+        conn,
+        [
+            {"Id": "1", "Name": "Zulu", "Type": "Movie", "ProviderIds": {}},
+            {"Id": "2", "Name": "alfa", "Type": "Series", "ProviderIds": {}},
+            {"Id": "3", "Name": "Mike", "Type": "Movie", "ProviderIds": {}},
+        ],
+    )
+    db.mark_error(conn, "3", "boom")
+    rows, total = db.list_items(
+        conn, offset=0, limit=2, q=None, type_=None, state="all"
+    )
+    assert total == 3 and [r["item_id"] for r in rows] == [
+        "2",
+        "3",
+    ]  # name order, case-insensitive
+    rows, total = db.list_items(
+        conn, offset=0, limit=10, q="mik", type_="Movie", state="error"
+    )
+    assert total == 1 and rows[0]["item_id"] == "3"
+    rows, total = db.list_items(
+        conn, offset=2, limit=10, q=None, type_=None, state="all"
+    )
+    assert total == 3 and [r["item_id"] for r in rows] == ["1"]
