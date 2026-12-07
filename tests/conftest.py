@@ -1,3 +1,4 @@
+import threading
 import types
 
 import pytest
@@ -12,7 +13,10 @@ _UNSET = object()
 
 # app.api writes one row per request via db.log_api_request; the api_state
 # fixture replaces it with this recorder so the repository database stays clean.
+# The event is set *after* the call is recorded, giving tests a happens-before
+# edge from a request to its log entry (and a bounded absence check for health).
 API_LOG_CALLS = []
+API_LOGGED = threading.Event()
 
 
 def _unexpected_fetch(imdb_id, etag):
@@ -52,6 +56,7 @@ def api_state(monkeypatch):
     counters leak between tests and /status writes to the repository database.
     """
     API_LOG_CALLS.clear()
+    API_LOGGED.clear()
     for store in (
         api._auth_failures,
         api._refresh_hits,
@@ -59,13 +64,18 @@ def api_state(monkeypatch):
         api._refresh_global,
     ):
         store.clear()
+
     # Patch the name api.db, not db.log_api_request: app.db is the same module
     # object, so patching the attribute would break tests that exercise the
     # real db.log_api_request.
+    def record_api_request(**kwargs):
+        API_LOG_CALLS.append(kwargs)
+        API_LOGGED.set()
+
     monkeypatch.setattr(
         api,
         "db",
-        types.SimpleNamespace(log_api_request=lambda **kw: API_LOG_CALLS.append(kw)),
+        types.SimpleNamespace(log_api_request=record_api_request),
     )
     monkeypatch.setattr(config, "API_TOKEN", "secret")
     monkeypatch.setattr(config, "API_RATE_LIMIT", 100)
@@ -78,8 +88,14 @@ def api_state(monkeypatch):
 
 @pytest.fixture
 def api_log_calls():
-    """The recorder that api uses instead of db.log_api_request."""
+    """The kwargs recorded for each api request instead of a database write."""
     return API_LOG_CALLS
+
+
+@pytest.fixture
+def api_logged():
+    """Event set after a request's kwargs have been appended to API_LOG_CALLS."""
+    return API_LOGGED
 
 
 @pytest.fixture(autouse=True)

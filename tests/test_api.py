@@ -82,7 +82,7 @@ def server(db_path):
         thread.join(timeout=5)
 
 
-def test_health_from_loopback(client, server, api_log_calls):
+def test_health_from_loopback(client, server, api_log_calls, api_logged):
     base_url, _ = server
 
     response = client.get(f"{base_url}/health", timeout=5)
@@ -91,7 +91,9 @@ def test_health_from_loopback(client, server, api_log_calls):
     payload = response.json()
     assert payload["status"] == "ok"
     assert isinstance(payload["uptime_seconds"], int)
-    # healthcheck polling must never reach the api_stats table
+    # healthcheck polling must never reach the api_stats table. The bounded
+    # wait makes the absence check fail if the handler logs after responding.
+    assert api_logged.wait(0.2) is False, f"health request was logged: {api_log_calls}"
     assert api_log_calls == []
 
 
@@ -103,6 +105,18 @@ def test_health_rejected_for_non_loopback():
     handler.client_address = ("10.0.0.5", 1)
 
     assert handler._is_loopback() is False
+
+
+def test_non_loopback_health_returns_403(client, server, monkeypatch):
+    base_url, _ = server
+    # Force the handler's view of the peer without leaving the loopback
+    # interface, so the rejection response itself is exercised.
+    monkeypatch.setattr(api.ApiHandler, "_is_loopback", lambda self: False)
+
+    response = client.get(f"{base_url}/health", timeout=5)
+
+    assert response.status_code == 403
+    assert response.json() == {"error": "healthcheck is loopback only"}
 
 
 def test_status_requires_token(client, server):
@@ -276,6 +290,46 @@ def test_unknown_path_returns_404(client, server):
     response = client.get(f"{base_url}/nope", timeout=5)
 
     assert response.status_code == 404
+    assert response.json() == {"error": "not found"}
+
+
+@pytest.mark.parametrize(
+    "method,path,headers,expected",
+    [
+        pytest.param(
+            "GET",
+            "/nope",
+            {},
+            {"endpoint": "/nope", "method": "GET", "status": 404},
+            id="unknown-path-404",
+        ),
+        pytest.param(
+            "GET",
+            "/status",
+            AUTH,
+            {"endpoint": "/status", "method": "GET", "status": 200},
+            id="status-200",
+        ),
+        pytest.param(
+            "POST",
+            "/refresh",
+            AUTH,
+            {"endpoint": "/refresh", "method": "POST", "status": 202},
+            id="refresh-202",
+        ),
+    ],
+)
+def test_api_logging_records_exact_request(
+    client, server, api_log_calls, api_logged, method, path, headers, expected
+):
+    base_url, _ = server
+
+    response = client.request(method, f"{base_url}{path}", headers=headers, timeout=5)
+
+    assert response.status_code == expected["status"]
+    # wait for the post-response _log_stats call, then assert its exact shape
+    assert api_logged.wait(2) is True, "request was not recorded"
+    assert api_log_calls == [expected]
 
 
 def test_metrics_content_type_and_labels(client, server):
@@ -308,3 +362,4 @@ def test_api_disabled_without_token(client, server, monkeypatch):
     response = client.get(f"{base_url}/status", timeout=5)
 
     assert response.status_code == 503
+    assert response.json() == {"error": "API token not configured"}
