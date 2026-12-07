@@ -30,6 +30,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
+from typing import Any
 
 from . import btttr, config, db, jellyfin
 
@@ -234,6 +235,96 @@ def update_item(
         )
         return "updated"
     return fail("upload failed")
+
+
+def retry_item(item_id: str, lock: Any | None = None) -> dict[str, Any]:
+    """Force-refresh one item's poster for the GUI's retry button.
+
+    The item is rebuilt from Jellyfin (``Name``/``Type``/``ProviderIds``) rather
+    than from the lowercase ``db.list_items`` row: the upload path passes
+    ``name``/``type`` to :func:`db.save_poster`, which is what clears a previous
+    ``last_error``. The btttr cache is dropped and the poster is fetched without
+    ``If-None-Match``, so a cached ``error`` or an unchanged ETag cannot short
+    circuit the forced upload.
+
+    Returns a result dict the HTTP layer maps to a status: ``busy`` (a run holds
+    the lock), ``not_found``, ``updated``/``skipped``, or ``error`` with a
+    ``reason``. It leaves ``last_result`` alone and publishes only its own
+    one-item progress.
+    """
+    lock = lock if lock is not None else sync_lock
+    if not lock.acquire(blocking=False):
+        return {"status": "busy", "error": "run in progress"}
+    started = False
+    try:
+        items = jellyfin.get_media_items()
+        if items is None:
+            return {"status": "error", "error": "Jellyfin library unavailable"}
+        item = next(
+            (candidate for candidate in items if candidate.get("Id") == item_id),
+            None,
+        )
+        if item is None:
+            return {"status": "not_found"}
+        imdb_id = (item.get("ProviderIds") or {}).get("Imdb")
+        if not imdb_id:
+            return {"status": "error", "error": "item has no IMDb id"}
+
+        conn = db.init_db()
+        try:
+            row = conn.execute(
+                "SELECT image_tag, source_etag FROM posters WHERE item_id = ?",
+                (item_id,),
+            ).fetchone()
+            db_tag, db_etag = (row[0], row[1]) if row else (None, None)
+            fresh_tags = jellyfin.fetch_fresh_tags([item_id])
+            current_tag = (fresh_tags or {}).get(item_id) or db_tag
+
+            # One switch drives both halves of "forced": the unconditional GET
+            # and update_item's force branch. Flipping it to False reproduces
+            # the scheduled path, which a matching tag would skip.
+            force = True
+            btttr.clear_cache()
+            _publish_progress(
+                running=True,
+                phase="uploading",
+                total=1,
+                processed=0,
+                started_at=datetime.now(timezone.utc).isoformat(),
+                reason="gui",
+            )
+            started = True
+            status, data, new_etag = btttr.fetch_poster(
+                imdb_id, None if force else db_etag
+            )
+            outcome = update_item(
+                conn,
+                item,
+                imdb_id,
+                db_tag,
+                db_etag,
+                status,
+                data,
+                new_etag,
+                current_tag,
+                force=force,
+            )
+            _publish_progress(processed=1)
+        finally:
+            conn.close()
+
+        if outcome in ("updated", "skipped"):
+            return {"status": outcome}
+        reason = (
+            "Jellyfin upload failed"
+            if status == "changed"
+            else "btttr.cc source returned an error"
+        )
+        return {"status": "error", "error": reason}
+    finally:
+        if started:
+            _publish_progress(running=False, phase=None)
+        lock.release()
 
 
 def run_once(force, reason="scheduled"):
@@ -461,7 +552,7 @@ def main():
                 start_gui_server(
                     GuiDeps(
                         run_once=run_once,
-                        retry_item=None,  # the retry route arrives in Task 5
+                        retry_item=retry_item,
                         sync_lock=sync_lock,
                         last_result=last_result,
                         result_snapshot=result_snapshot,

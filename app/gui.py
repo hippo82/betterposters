@@ -10,6 +10,8 @@ Routes (all guarded by the ``Host`` allowlist):
   GET /api/items     paged search over the ``posters`` table
   GET /api/logs      log entries newer than ``after`` (bounded ring)
   GET /api/settings  effective configuration, secrets redacted
+  POST /api/run      start one run in a daemon thread (custom header required)
+  POST /api/items/{id}/refresh  force-refresh one item (custom header required)
   GET /<anything>    a file from ``GUI_DIST``, or ``index.html`` for the SPA
 
 Configuration (in config.py):
@@ -19,8 +21,8 @@ Configuration (in config.py):
   GUI_ALLOWED_HOSTS   comma-separated Host allowlist; anything else gets 421
   GUI_DEV_ORIGIN      reserved for the mutating routes and the vite dev server
 
-The mutating routes and ``retry_item`` land in the next task; ``GuiDeps``
-already carries the field so the wiring does not change then.
+The two mutating routes require ``X-Requested-With: betterposters-gui`` and,
+when ``Origin`` is present, the GUI's own origin or a ``GUI_DEV_ORIGIN`` entry.
 """
 
 from __future__ import annotations
@@ -40,6 +42,11 @@ from . import config, db, logbuf
 
 REDACTED = "***"
 _SECRET_SETTINGS = ("api_key", "api_token")
+_MUTATION_HEADER = "X-Requested-With"
+_MUTATION_VALUE = "betterposters-gui"
+_RETRY_PREFIX = "/api/items/"
+_RETRY_SUFFIX = "/refresh"
+_MAX_BODY = 64 * 1024
 _BUILD_HINT = (
     "The web GUI has not been built.\n"
     "Run `pnpm --dir web build` and point GUI_DIST at its output "
@@ -155,6 +162,54 @@ def _host_allowed(host_header: str | None) -> bool:
     host = host_header.strip().lower()
     allowed = _allowed_hosts()
     return host in allowed or _strip_port(host) in allowed
+
+
+def _origin_allowed(origin: str | None, host: str | None) -> bool:
+    """True when ``Origin`` is the GUI's own origin or a configured dev one.
+
+    A missing Origin (curl, server-side clients) is accepted: the custom
+    ``X-Requested-With`` header is already required, and a browser cannot add
+    that header to a cross-origin form or image request.
+    """
+    if not origin:
+        return True
+    if not host:
+        return False
+    try:
+        parts = urlsplit(origin.strip())
+    except ValueError:  # malformed IPv6 literal / URL
+        return False
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return False
+    own = host.strip().lower()
+    if parts.netloc.lower() == own:
+        return True
+    for raw in config.GUI_DEV_ORIGIN.split(","):
+        try:
+            dev = urlsplit(raw.strip().lower().rstrip("/"))
+        except ValueError:
+            continue
+        if (
+            dev.scheme
+            and dev.netloc
+            and (dev.scheme, dev.netloc)
+            == (
+                parts.scheme,
+                parts.netloc.lower(),
+            )
+        ):
+            return True
+    return False
+
+
+def _retry_item_id(path: str) -> str | None:
+    """``/api/items/<id>/refresh`` -> ``<id>``; anything else -> ``None``."""
+    if not path.startswith(_RETRY_PREFIX) or not path.endswith(_RETRY_SUFFIX):
+        return None
+    raw = path[len(_RETRY_PREFIX) : -len(_RETRY_SUFFIX)]
+    if not raw or "/" in raw:
+        return None
+    return unquote(raw)
 
 
 def _query_int(
@@ -336,6 +391,102 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
     def _handle_settings(self) -> None:
         self._send(200, _public_settings(self.deps.settings))
 
+    def _mutation_guard(self) -> bool:
+        """Host allowlist, then the CSRF header, then a same-origin check."""
+        if not self._guard():
+            return False
+        if self.headers.get(_MUTATION_HEADER) != _MUTATION_VALUE:
+            self._discard_body()
+            self._send(400, {"error": "missing X-Requested-With header"})
+            return False
+        if not _origin_allowed(self.headers.get("Origin"), self.headers.get("Host")):
+            self._discard_body()
+            self._send(403, {"error": "cross-origin request rejected"})
+            return False
+        return True
+
+    def _content_length(self) -> int:
+        try:
+            return max(0, int(self.headers.get("Content-Length") or 0))
+        except ValueError:
+            return 0
+
+    def _discard_body(self) -> None:
+        """Drain a rejected request's body so the connection stays usable."""
+        length = self._content_length()
+        if 0 < length <= _MAX_BODY:
+            self.rfile.read(length)
+        elif length:
+            self.close_connection = True
+
+    def _read_json(self) -> dict[str, Any] | None:
+        """A JSON object body; ``{}`` when absent. Sends the error itself."""
+        length = self._content_length()
+        if length == 0:
+            return {}
+        if length > _MAX_BODY:
+            self.close_connection = True
+            self._send(413, {"error": "request body too large"})
+            return None
+        raw = self.rfile.read(length)
+        try:
+            payload = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send(400, {"error": "invalid JSON"})
+            return None
+        if not isinstance(payload, dict):
+            self._send(400, {"error": "expected a JSON object"})
+            return None
+        return payload
+
+    def _handle_run(self) -> None:
+        if not self._mutation_guard():
+            return
+        payload = self._read_json()
+        if payload is None:
+            return
+        if self.deps.run_once is None or self.deps.sync_lock is None:
+            self._send(503, {"error": "run not available"})
+            return
+        force = bool(payload.get("force", False))
+        lock = self.deps.sync_lock
+        if not lock.acquire(blocking=False):
+            self._send(202, {"status": "already running"})
+            return
+
+        def worker() -> None:
+            try:
+                self.deps.run_once(force=force, reason="gui")
+            finally:
+                lock.release()
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._send(202, {"status": "refresh started"})
+
+    def _handle_retry(self, item_id: str) -> None:
+        if not self._mutation_guard():
+            return
+        self._discard_body()
+        if self.deps.retry_item is None:
+            self._send(503, {"error": "retry not available"})
+            return
+        try:
+            result = self.deps.retry_item(item_id)
+        except sqlite3.Error:
+            self._send(503, {"error": "database unavailable"})
+            return
+
+        status = result.get("status") if isinstance(result, dict) else None
+        if status == "busy":
+            self._send(409, {"error": result.get("error") or "run in progress"})
+        elif status == "not_found":
+            self._send(404, {"error": "item not found"})
+        elif status in ("updated", "skipped"):
+            self._send(202, {"status": "retry started"})
+        else:
+            reason = result.get("error") if isinstance(result, dict) else None
+            self._send(502, {"error": reason or "retry failed"})
+
     def _serve_static(self, path: str) -> None:
         dist = Path(self.deps.dist_dir)
         if not dist.is_dir():
@@ -376,8 +527,20 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
         )
 
-    # The mutating routes arrive with Task 5; every other verb is rejected.
-    do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_HEAD = do_TRACE = (
+    def do_POST(self) -> None:
+        url = urlsplit(self.path)
+        path = url.path
+        if path == "/api/run":
+            self._handle_run()
+            return
+        item_id = _retry_item_id(path)
+        if item_id is not None:
+            self._handle_retry(item_id)
+            return
+        # every other POST keeps the read-only server's 405 + connection close
+        self._method_not_allowed()
+
+    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_HEAD = do_TRACE = (
         _method_not_allowed
     )
 

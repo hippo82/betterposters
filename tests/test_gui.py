@@ -19,8 +19,11 @@ import requests
 
 from app import config, db, gui, logbuf, main
 
+from tests.support import fetch_all
+
 SECRET_KEY = "real-api-key"
 SECRET_TOKEN = "real-api-token"
+HDR = {"X-Requested-With": "betterposters-gui"}
 
 
 def now():
@@ -41,11 +44,30 @@ def client():
     session.close()
 
 
+class RunRecorder:
+    """Records run_once calls and lets a test wait for the worker thread."""
+
+    def __init__(self):
+        self.called = threading.Event()
+        self.calls = []
+
+    def __call__(self, force, reason="scheduled"):
+        self.calls.append((force, reason))
+        self.called.set()
+
+    def wait(self, timeout=None):
+        return self.called.wait(timeout)
+
+
 def make_deps(db_path, dist_dir):
-    return gui.GuiDeps(
-        run_once=None,
-        retry_item=None,
-        sync_lock=threading.Lock(),
+    run_recorder = RunRecorder()
+    lock = threading.Lock()
+    deps = gui.GuiDeps(
+        run_once=run_recorder,
+        # Production wires main.sync_lock into both slots; the fixture does the
+        # same explicitly so the 409 test can hold the lock retry_item sees.
+        retry_item=lambda item_id: main.retry_item(item_id, lock=lock),
+        sync_lock=lock,
         last_result={"updated": 2, "errors": 0},
         progress_getter=lambda: {
             "running": False,
@@ -72,6 +94,8 @@ def make_deps(db_path, dist_dir):
         },
         dist_dir=dist_dir,
     )
+    deps.calls = run_recorder
+    return deps
 
 
 @pytest.fixture
@@ -115,6 +139,25 @@ def seed(db_path, *names):
                 for index, name in enumerate(names)
             ],
         )
+    finally:
+        conn.close()
+
+
+def jellyfin_item(item_id="m1", imdb="tt1", name="M1"):
+    return {
+        "Id": item_id,
+        "Name": name,
+        "Type": "Movie",
+        "ProviderIds": {} if imdb is None else {"Imdb": imdb},
+    }
+
+
+def seed_retry_row(db_path, item_id="m1", imdb_id="tt1", tag="t1"):
+    """A row the last scheduled run left with a matching tag and an error."""
+    conn = db.init_db()
+    try:
+        db.save_poster(conn, item_id, imdb_id, tag, '"e1"')
+        db.mark_error(conn, item_id, "btttr.cc source returned an error")
     finally:
         conn.close()
 
@@ -450,3 +493,152 @@ def test_start_gui_server_serves_status(db_path, tmp_path):
         server.server_close()
 
     assert response.status_code == 200
+
+
+# --- mutating routes -------------------------------------------------------
+
+
+def test_run_requires_custom_header(client, gui_server):
+    response = client.post(
+        f"{gui_server.url}/api/run", json={"force": False}, timeout=5
+    )
+
+    assert response.status_code == 400
+    assert gui_server.deps.calls.calls == []
+
+
+def test_retry_requires_custom_header(client, gui_server, run_env):
+    run_env(items=[])
+    response = client.post(f"{gui_server.url}/api/items/m1/refresh", timeout=5)
+
+    assert response.status_code == 400
+
+
+def test_run_starts_once(client, gui_server):
+    response = client.post(
+        f"{gui_server.url}/api/run", json={"force": True}, headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 202
+    assert response.json() == {"status": "refresh started"}
+    assert gui_server.deps.calls.wait(2)
+    assert gui_server.deps.calls.calls == [(True, "gui")]
+
+
+def test_run_reports_already_running(client, gui_server):
+    gui_server.deps.sync_lock.acquire()
+    try:
+        response = client.post(
+            f"{gui_server.url}/api/run", json={}, headers=HDR, timeout=5
+        )
+        body = response.json()
+    finally:
+        gui_server.deps.sync_lock.release()
+
+    assert response.status_code == 202
+    assert body["status"] == "already running"
+    assert gui_server.deps.calls.calls == []
+
+
+def test_run_rejects_foreign_origin(client, gui_server):
+    response = client.post(
+        f"{gui_server.url}/api/run",
+        json={},
+        headers={**HDR, "Origin": "http://attacker.example"},
+        timeout=5,
+    )
+
+    assert response.status_code == 403
+    assert gui_server.deps.calls.calls == []
+
+
+def test_run_accepts_its_own_origin(client, gui_server):
+    response = client.post(
+        f"{gui_server.url}/api/run",
+        json={},
+        headers={**HDR, "Origin": gui_server.url},
+        timeout=5,
+    )
+
+    assert response.status_code == 202
+    assert gui_server.deps.calls.wait(2)
+
+
+def test_run_accepts_the_configured_dev_origin(client, gui_server, monkeypatch):
+    monkeypatch.setattr(config, "GUI_DEV_ORIGIN", "http://127.0.0.1:5173")
+
+    response = client.post(
+        f"{gui_server.url}/api/run",
+        json={},
+        headers={**HDR, "Origin": "http://127.0.0.1:5173"},
+        timeout=5,
+    )
+
+    assert response.status_code == 202
+    assert gui_server.deps.calls.wait(2)
+
+
+def test_retry_rejects_foreign_origin(client, gui_server, run_env):
+    run_env(items=[])
+    response = client.post(
+        f"{gui_server.url}/api/items/m1/refresh",
+        headers={**HDR, "Origin": "http://attacker.example"},
+        timeout=5,
+    )
+
+    assert response.status_code == 403
+
+
+def test_retry_forces_upload_when_tag_matches(client, gui_server, run_env, db_path):
+    seed_retry_row(db_path)
+    env = run_env(
+        items=[jellyfin_item()],
+        fresh_tags={"m1": "t1"},
+        # A conditional GET would replay the old state (304 for the stored ETag,
+        # and the matching tag would then skip); only the forced, unconditional
+        # fetch yields new bytes.
+        posters=lambda imdb_id, etag: (
+            ("unchanged", None, '"e1"') if etag else ("changed", b"jpg", '"e2"')
+        ),
+    )
+
+    response = client.post(
+        f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 202
+    assert response.json() == {"status": "retry started"}
+    assert env.calls["fetch"] == [("tt1", None)]
+    assert env.calls["upload"] == [("m1", b"jpg")]
+    # the success must clear the error state, so the retry built the item from
+    # Jellyfin (Name/Type present) rather than from the lowercase DB row
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [(None,)]
+    # its own progress, and last_result is left untouched
+    assert main.progress["total"] == 1
+    assert main.progress["processed"] == 1
+    assert main.progress["running"] is False
+    assert main.last_result["updated"] is None
+
+
+def test_retry_unknown_item_is_404(client, gui_server, run_env):
+    run_env(items=[jellyfin_item()])
+
+    response = client.post(
+        f"{gui_server.url}/api/items/nope/refresh", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 404
+
+
+def test_retry_while_run_holds_lock_is_409(client, gui_server, run_env):
+    run_env(items=[])
+    gui_server.deps.sync_lock.acquire()
+    try:
+        response = client.post(
+            f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5
+        )
+    finally:
+        gui_server.deps.sync_lock.release()
+
+    assert response.status_code == 409
+    assert response.json() == {"error": "run in progress"}
