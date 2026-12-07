@@ -603,7 +603,7 @@ The virtual environment already exists from Tasks 1–6. From the repo root:
 uv run --no-sync pytest -q
 ```
 
-Expected: `86 passed`.
+Expected: `90 passed`.
 
 - [ ] **Step 5: Commit**
 
@@ -645,4 +645,5 @@ empty `Imdb` string (Task 5), seasons-only library (Task 5), 200 without `ETag` 
   `conftest.py`. pytest loads `conftest.py` twice (plugin and module), which
   produced the Task 3 finding; the fakes are imported from a single module.
 - Test counts were corrected during execution: Task 5 → 22, Task 6 → 23,
-  cumulative total 86.
+  cumulative total 90. The last four tests came from the whole-branch review
+  wave: the cache-clear contract test and three truthy `UPDATE_SEASONS` cases.
