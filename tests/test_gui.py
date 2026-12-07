@@ -187,6 +187,19 @@ class PosterSession:
         )
 
 
+def fail_worker_threads(monkeypatch):
+    """Fail only the GUI worker spawn, not the HTTP server's request thread."""
+    real_thread = threading.Thread
+
+    def selective(*args, **kwargs):
+        target = kwargs.get("target") or (args[0] if args else None)
+        if getattr(target, "__name__", "") == "worker":
+            raise RuntimeError("thread budget exhausted")
+        return real_thread(*args, **kwargs)
+
+    monkeypatch.setattr(threading, "Thread", selective)
+
+
 def test_status_shape_and_settings_redaction(client, gui_server):
     body = client.get(f"{gui_server.url}/api/status", timeout=5).json()
 
@@ -718,7 +731,7 @@ def test_retry_jellyfin_unavailable_is_502(client, gui_server, run_env, db_path)
     )
 
     assert response.status_code == 502
-    assert response.json() == {"error": "Jellyfin library unavailable"}
+    assert response.json() == {"error": "Jellyfin library unreachable"}
 
 
 def test_retry_source_error_is_502_and_recorded(client, gui_server, run_env, db_path):
@@ -739,6 +752,87 @@ def test_retry_source_error_is_502_and_recorded(client, gui_server, run_env, db_
     assert fetch_all(db_path, "SELECT last_error FROM posters") == [
         ("btttr.cc source returned an error",)
     ]
+
+
+def test_retry_item_gone_from_jellyfin_records_error(
+    client, gui_server, run_env, db_path
+):
+    seed_retry_row(db_path)
+    run_env(items=[])  # the listing still has the row; Jellyfin lost the item
+
+    response = client.post(
+        f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 202
+    wait_for_retry()
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [
+        ("item not present in Jellyfin",)
+    ]
+
+
+def test_retry_jellyfin_unavailable_records_error(client, gui_server, run_env, db_path):
+    seed_retry_row(db_path)
+    run_env(items=None)
+
+    response = client.post(
+        f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 202
+    wait_for_retry()
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [
+        ("Jellyfin library unreachable",)
+    ]
+
+
+def test_retry_real_item_non_json_is_502(
+    client, gui_server, run_env, db_path, monkeypatch
+):
+    """The real retry_item, not a stubbed dep, turns a bad body into a 502."""
+    seed_retry_row(db_path)
+    run_env(items=[jellyfin_item()], fresh_tags={"m1": "t1"})
+
+    def not_json():
+        raise ValueError("not json")
+
+    monkeypatch.setattr(jellyfin, "get_media_items", not_json)
+    gui_server.deps.retry_async = False
+
+    response = client.post(
+        f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 502
+    assert response.json() == {"error": "not json"}
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [
+        ("Jellyfin library unreachable",)
+    ]
+
+
+def test_run_thread_start_failure_releases_lock(client, gui_server, monkeypatch):
+    fail_worker_threads(monkeypatch)
+
+    response = client.post(f"{gui_server.url}/api/run", json={}, headers=HDR, timeout=5)
+
+    assert response.status_code == 503
+    assert gui_server.deps.sync_lock.acquire(blocking=False)
+    gui_server.deps.sync_lock.release()
+
+
+def test_retry_thread_start_failure_releases_lock(
+    client, gui_server, db_path, monkeypatch
+):
+    seed_retry_row(db_path)
+    fail_worker_threads(monkeypatch)
+
+    response = client.post(
+        f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 503
+    assert gui_server.deps.sync_lock.acquire(blocking=False)
+    gui_server.deps.sync_lock.release()
 
 
 def test_retry_upstream_exception_is_502(client, gui_server, db_path):
@@ -768,14 +862,25 @@ def test_retry_without_a_collaborator_is_503(client, gui_server):
     assert response.status_code == 503
 
 
-def test_retry_unknown_item_is_404(client, gui_server, run_env):
-    run_env(items=[jellyfin_item()])
+def test_retry_unknown_item_is_404(client, gui_server, db_path):
+    seed(db_path, "Alien")  # the DB exists, but has no row for "nope"
 
     response = client.post(
         f"{gui_server.url}/api/items/nope/refresh", headers=HDR, timeout=5
     )
 
     assert response.status_code == 404
+
+
+def test_retry_database_unavailable_is_503(client, gui_server, tmp_path):
+    gui_server.deps.db_path = str(tmp_path / "missing.db")
+
+    response = client.post(
+        f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 503
+    assert response.json() == {"error": "database unavailable"}
 
 
 def test_retry_while_run_holds_lock_is_409(client, gui_server, run_env):

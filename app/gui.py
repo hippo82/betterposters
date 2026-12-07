@@ -73,7 +73,7 @@ class GuiDeps:
         log_buffer: logbuf.LogBuffer | None = None,
         settings: dict[str, Any] | None = None,
         dist_dir: str | None = None,
-        retry_async: bool = True,
+        retry_async: bool = True,  # tests set False; production never does
     ) -> None:
         self.run_once = run_once
         self.retry_item = retry_item
@@ -243,26 +243,28 @@ def _connect_read_only(path: str) -> sqlite3.Connection:
     return sqlite3.connect(f"file:{quoted}?mode=ro", uri=True, timeout=5)
 
 
-def _item_known(path: str, item_id: str) -> bool:
-    """Whether the listing has a row for ``item_id`` (the GUI's retry targets).
+def _item_state(path: str, item_id: str) -> str:
+    """``known`` / ``absent`` / ``unavailable`` for a retry target.
 
     This is the synchronous 404 check: the SPA only offers Retry for rows it
     read from ``/api/items``. The item's *data* still comes from Jellyfin in
     ``main.retry_item``; this only decides whether the id is worth queueing.
+    A read error is distinct from absence, so the route can keep answering
+    ``503 database unavailable`` instead of lying with a 404.
     """
     try:
         conn = _connect_read_only(path)
     except sqlite3.Error:
-        return False
+        return "unavailable"
     try:
         row = conn.execute(
             "SELECT 1 FROM posters WHERE item_id = ?", (item_id,)
         ).fetchone()
-        return row is not None
     except sqlite3.Error:
-        return False
+        return "unavailable"
     finally:
         conn.close()
+    return "known" if row is not None else "absent"
 
 
 def _gui_version(dist_dir: str) -> str:
@@ -487,15 +489,19 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             finally:
                 lock.release()
 
-        threading.Thread(target=worker, daemon=True).start()
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception:
+            logger.exception("Could not start the run worker")
+            lock.release()
+            self._send(503, {"error": "could not start run"})
+            return
         self._send(202, {"status": "refresh started"})
 
     def _send_retry_result(self, result: Any) -> None:
         """Map ``main.retry_item``'s result dict to an HTTP response."""
         status = result.get("status") if isinstance(result, dict) else None
-        if status == "busy":
-            self._send(409, {"error": result.get("error") or "run in progress"})
-        elif status == "not_found":
+        if status == "not_found":
             self._send(404, {"error": "item not found"})
         elif status in ("updated", "skipped"):
             self._send(202, {"status": "retry started"})
@@ -507,11 +513,7 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         if not self._mutation_guard():
             return
         self._discard_body()
-        if (
-            self.deps.retry_item is None
-            or self.deps.sync_lock is None
-            or self.deps.db_path is None
-        ):
+        if self.deps.retry_item is None or self.deps.sync_lock is None:
             self._send(503, {"error": "retry not available"})
             return
 
@@ -521,11 +523,17 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         if not lock.acquire(blocking=False):
             self._send(409, {"error": "run in progress"})
             return
-        if not _item_known(self.deps.db_path, item_id):
+        state = _item_state(self.deps.db_path, item_id)
+        if state == "unavailable":
+            lock.release()
+            self._send(503, {"error": "database unavailable"})
+            return
+        if state == "absent":
             lock.release()
             self._send(404, {"error": "item not found"})
             return
 
+        # Test seam only: production never sets retry_async=False.
         if not self.deps.retry_async:
             try:
                 result = self.deps.retry_item(item_id, lock=lock, held=True)
@@ -549,7 +557,13 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             finally:
                 lock.release()
 
-        threading.Thread(target=worker, daemon=True).start()
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception:
+            logger.exception("Could not start the retry worker")
+            lock.release()
+            self._send(503, {"error": "could not start retry"})
+            return
         self._send(202, {"status": "retry started"})
 
     def _serve_static(self, path: str) -> None:

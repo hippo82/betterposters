@@ -25,6 +25,7 @@ import fcntl
 import logging
 import os
 import signal
+import sqlite3
 import sys
 import threading
 import time
@@ -246,6 +247,18 @@ def update_item(
     return fail("upload failed")
 
 
+def _record_retry_failure(item_id: str, reason: str) -> None:
+    """Persist a retry failure on the item row; never mask the original error."""
+    try:
+        conn = db.init_db()
+        try:
+            db.mark_error(conn, item_id, reason)
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        logger.exception("Could not record retry failure for %s", item_id)
+
+
 def retry_item(
     item_id: str,
     lock: Any | None = None,
@@ -286,15 +299,25 @@ def retry_item(
     )
     try:
         try:
-            items = jellyfin.get_media_items()
+            try:
+                items = jellyfin.get_media_items()
+            except Exception:
+                _record_retry_failure(item_id, "Jellyfin library unreachable")
+                raise
             if items is None:
-                return {"status": "error", "error": "Jellyfin library unavailable"}
+                reason = "Jellyfin library unreachable"
+                _record_retry_failure(item_id, reason)
+                logger.warning("Retry for %s failed: %s", item_id, reason)
+                return {"status": "error", "error": reason}
             item = next(
                 (candidate for candidate in items if candidate.get("Id") == item_id),
                 None,
             )
             if item is None:
-                return {"status": "not_found"}
+                reason = "item not present in Jellyfin"
+                _record_retry_failure(item_id, reason)
+                logger.warning("Retry for %s failed: %s", item_id, reason)
+                return {"status": "not_found", "error": reason}
             imdb_id = (item.get("ProviderIds") or {}).get("Imdb")
             if not imdb_id:
                 return {"status": "error", "error": "item has no IMDb id"}
