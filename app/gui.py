@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import logging
 import mimetypes
 import sqlite3
 import threading
@@ -39,6 +40,8 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import config, db, logbuf
+
+logger = logging.getLogger(__name__)
 
 REDACTED = "***"
 _SECRET_SETTINGS = ("api_key", "api_token")
@@ -70,9 +73,11 @@ class GuiDeps:
         log_buffer: logbuf.LogBuffer | None = None,
         settings: dict[str, Any] | None = None,
         dist_dir: str | None = None,
+        retry_async: bool = True,
     ) -> None:
         self.run_once = run_once
         self.retry_item = retry_item
+        self.retry_async = retry_async
         self.sync_lock = sync_lock
         self.last_result = last_result if last_result is not None else {}
         self.result_snapshot = result_snapshot or (lambda: dict(self.last_result))
@@ -236,6 +241,28 @@ def _connect_read_only(path: str) -> sqlite3.Connection:
     """Open an existing database for reading; never create a missing file."""
     quoted = quote(str(path), safe="/:")
     return sqlite3.connect(f"file:{quoted}?mode=ro", uri=True, timeout=5)
+
+
+def _item_known(path: str, item_id: str) -> bool:
+    """Whether the listing has a row for ``item_id`` (the GUI's retry targets).
+
+    This is the synchronous 404 check: the SPA only offers Retry for rows it
+    read from ``/api/items``. The item's *data* still comes from Jellyfin in
+    ``main.retry_item``; this only decides whether the id is worth queueing.
+    """
+    try:
+        conn = _connect_read_only(path)
+    except sqlite3.Error:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM posters WHERE item_id = ?", (item_id,)
+        ).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
 
 
 def _gui_version(dist_dir: str) -> str:
@@ -448,7 +475,7 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         if self.deps.run_once is None or self.deps.sync_lock is None:
             self._send(503, {"error": "run not available"})
             return
-        force = bool(payload.get("force", False))
+        force = payload.get("force") is True
         lock = self.deps.sync_lock
         if not lock.acquire(blocking=False):
             self._send(202, {"status": "already running"})
@@ -463,19 +490,8 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         threading.Thread(target=worker, daemon=True).start()
         self._send(202, {"status": "refresh started"})
 
-    def _handle_retry(self, item_id: str) -> None:
-        if not self._mutation_guard():
-            return
-        self._discard_body()
-        if self.deps.retry_item is None:
-            self._send(503, {"error": "retry not available"})
-            return
-        try:
-            result = self.deps.retry_item(item_id)
-        except sqlite3.Error:
-            self._send(503, {"error": "database unavailable"})
-            return
-
+    def _send_retry_result(self, result: Any) -> None:
+        """Map ``main.retry_item``'s result dict to an HTTP response."""
         status = result.get("status") if isinstance(result, dict) else None
         if status == "busy":
             self._send(409, {"error": result.get("error") or "run in progress"})
@@ -486,6 +502,55 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         else:
             reason = result.get("error") if isinstance(result, dict) else None
             self._send(502, {"error": reason or "retry failed"})
+
+    def _handle_retry(self, item_id: str) -> None:
+        if not self._mutation_guard():
+            return
+        self._discard_body()
+        if (
+            self.deps.retry_item is None
+            or self.deps.sync_lock is None
+            or self.deps.db_path is None
+        ):
+            self._send(503, {"error": "retry not available"})
+            return
+
+        # The busy check must happen before the worker starts: once it is
+        # answering 202, a failure can only be observed through /api/status.
+        lock = self.deps.sync_lock
+        if not lock.acquire(blocking=False):
+            self._send(409, {"error": "run in progress"})
+            return
+        if not _item_known(self.deps.db_path, item_id):
+            lock.release()
+            self._send(404, {"error": "item not found"})
+            return
+
+        if not self.deps.retry_async:
+            try:
+                result = self.deps.retry_item(item_id, lock=lock, held=True)
+            except Exception as exc:  # a bad upstream response must not kill the socket
+                self._send(502, {"error": str(exc)[:200]})
+                return
+            finally:
+                lock.release()
+            self._send_retry_result(result)
+            return
+
+        def worker() -> None:
+            try:
+                result = self.deps.retry_item(item_id, lock=lock, held=True)
+                if isinstance(result, dict) and result.get("status") == "error":
+                    logger.warning(
+                        "GUI retry for %s failed: %s", item_id, result.get("error")
+                    )
+            except Exception:  # pragma: no cover - retry_item handles its own
+                logger.exception("GUI retry for %s crashed", item_id)
+            finally:
+                lock.release()
+
+        threading.Thread(target=worker, daemon=True).start()
+        self._send(202, {"status": "retry started"})
 
     def _serve_static(self, path: str) -> None:
         dist = Path(self.deps.dist_dir)

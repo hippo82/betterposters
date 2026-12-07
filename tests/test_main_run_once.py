@@ -246,7 +246,7 @@ def test_force_logs_error_when_upload_fails(run_env, db_path, caplog):
     assert fetch_all(
         db_path, "SELECT imdb_id, image_tag, source_etag FROM posters"
     ) == [("tt1", "t1", "e1")]
-    assert "force upload failed" in caplog.text
+    assert "Jellyfin upload failed" in caplog.text
 
 
 def test_upload_failure_on_changed_source_counts_as_error(run_env, db_path):

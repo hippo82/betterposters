@@ -184,17 +184,26 @@ def update_item(
         return "error"
 
     if force:
-        if status == "changed" and jellyfin.upload_image(item_id, data):
-            db.save_poster(
-                conn,
-                item_id,
-                imdb_id,
-                jellyfin.get_fresh_tag(item_id, current_tag) or current_tag,
-                new_etag or db_etag,
-                name=item.get("Name"),
-                type=item.get("Type"),
-            )
-            return "updated"
+        # A manual retry ignores the decision table but still needs bytes: a
+        # 304 or a source error cannot be uploaded. The reason is mapped from
+        # the source status so the row and the HTTP error say the same thing.
+        if status == "changed":
+            if jellyfin.upload_image(item_id, data):
+                db.save_poster(
+                    conn,
+                    item_id,
+                    imdb_id,
+                    jellyfin.get_fresh_tag(item_id, current_tag) or current_tag,
+                    new_etag or db_etag,
+                    name=item.get("Name"),
+                    type=item.get("Type"),
+                )
+                return "updated"
+            return fail("Jellyfin upload failed")
+        if status == "error":
+            return fail("btttr.cc source returned an error")
+        if status == "unchanged":
+            return fail("btttr.cc returned 304 to an unconditional fetch")
         return fail(f"force upload failed (source status: {status})")
 
     if status == "error":
@@ -237,7 +246,12 @@ def update_item(
     return fail("upload failed")
 
 
-def retry_item(item_id: str, lock: Any | None = None) -> dict[str, Any]:
+def retry_item(
+    item_id: str,
+    lock: Any | None = None,
+    *,
+    held: bool = False,
+) -> dict[str, Any]:
     """Force-refresh one item's poster for the GUI's retry button.
 
     The item is rebuilt from Jellyfin (``Name``/``Type``/``ProviderIds``) rather
@@ -247,84 +261,87 @@ def retry_item(item_id: str, lock: Any | None = None) -> dict[str, Any]:
     ``If-None-Match``, so a cached ``error`` or an unchanged ETag cannot short
     circuit the forced upload.
 
+    ``held=True`` means the caller already acquired ``lock`` (the GUI handler
+    checks busy synchronously before spawning its worker). Direct callers leave
+    it false and get the non-blocking acquire here.
+
     Returns a result dict the HTTP layer maps to a status: ``busy`` (a run holds
     the lock), ``not_found``, ``updated``/``skipped``, or ``error`` with a
     ``reason``. It leaves ``last_result`` alone and publishes only its own
     one-item progress.
     """
     lock = lock if lock is not None else sync_lock
-    if not lock.acquire(blocking=False):
+    if not held and not lock.acquire(blocking=False):
         return {"status": "busy", "error": "run in progress"}
-    started = False
+
+    # Published before either Jellyfin call: a retry that times out must still
+    # be visible as running in /api/status, not look idle.
+    _publish_progress(
+        running=True,
+        phase="retrying",
+        total=1,
+        processed=0,
+        started_at=datetime.now(timezone.utc).isoformat(),
+        reason="gui-retry",
+    )
     try:
-        items = jellyfin.get_media_items()
-        if items is None:
-            return {"status": "error", "error": "Jellyfin library unavailable"}
-        item = next(
-            (candidate for candidate in items if candidate.get("Id") == item_id),
-            None,
-        )
-        if item is None:
-            return {"status": "not_found"}
-        imdb_id = (item.get("ProviderIds") or {}).get("Imdb")
-        if not imdb_id:
-            return {"status": "error", "error": "item has no IMDb id"}
-
-        conn = db.init_db()
         try:
-            row = conn.execute(
-                "SELECT image_tag, source_etag FROM posters WHERE item_id = ?",
-                (item_id,),
-            ).fetchone()
-            db_tag, db_etag = (row[0], row[1]) if row else (None, None)
-            fresh_tags = jellyfin.fetch_fresh_tags([item_id])
-            current_tag = (fresh_tags or {}).get(item_id) or db_tag
+            items = jellyfin.get_media_items()
+            if items is None:
+                return {"status": "error", "error": "Jellyfin library unavailable"}
+            item = next(
+                (candidate for candidate in items if candidate.get("Id") == item_id),
+                None,
+            )
+            if item is None:
+                return {"status": "not_found"}
+            imdb_id = (item.get("ProviderIds") or {}).get("Imdb")
+            if not imdb_id:
+                return {"status": "error", "error": "item has no IMDb id"}
 
-            # One switch drives both halves of "forced": the unconditional GET
-            # and update_item's force branch. Flipping it to False reproduces
-            # the scheduled path, which a matching tag would skip.
-            force = True
-            btttr.clear_cache()
-            _publish_progress(
-                running=True,
-                phase="uploading",
-                total=1,
-                processed=0,
-                started_at=datetime.now(timezone.utc).isoformat(),
-                reason="gui",
-            )
-            started = True
-            status, data, new_etag = btttr.fetch_poster(
-                imdb_id, None if force else db_etag
-            )
-            outcome = update_item(
-                conn,
-                item,
-                imdb_id,
-                db_tag,
-                db_etag,
-                status,
-                data,
-                new_etag,
-                current_tag,
-                force=force,
-            )
-            _publish_progress(processed=1)
-        finally:
-            conn.close()
+            conn = db.init_db()
+            try:
+                row = conn.execute(
+                    "SELECT image_tag, source_etag FROM posters WHERE item_id = ?",
+                    (item_id,),
+                ).fetchone()
+                db_tag, db_etag = (row[0], row[1]) if row else (None, None)
+                fresh_tags = jellyfin.fetch_fresh_tags([item_id])
+                current_tag = (fresh_tags or {}).get(item_id) or db_tag
 
-        if outcome in ("updated", "skipped"):
-            return {"status": outcome}
-        reason = (
-            "Jellyfin upload failed"
-            if status == "changed"
-            else "btttr.cc source returned an error"
-        )
-        return {"status": "error", "error": reason}
+                btttr.clear_cache()
+                status, data, new_etag = btttr.fetch_poster(imdb_id, None)
+                outcome = update_item(
+                    conn,
+                    item,
+                    imdb_id,
+                    db_tag,
+                    db_etag,
+                    status,
+                    data,
+                    new_etag,
+                    current_tag,
+                    force=True,
+                )
+                _publish_progress(processed=1)
+                if outcome in ("updated", "skipped"):
+                    return {"status": outcome}
+                # Report exactly what update_item recorded, so the row and the
+                # HTTP error cannot drift apart.
+                error_row = conn.execute(
+                    "SELECT last_error FROM posters WHERE item_id = ?", (item_id,)
+                ).fetchone()
+                reason = (error_row[0] if error_row else None) or "retry failed"
+                return {"status": "error", "error": reason}
+            finally:
+                conn.close()
+        except Exception as exc:  # a malformed upstream response must not escape
+            logger.exception("Retry failed for %s", item_id)
+            return {"status": "error", "error": str(exc)[:200]}
     finally:
-        if started:
-            _publish_progress(running=False, phase=None)
-        lock.release()
+        _publish_progress(running=False, phase=None)
+        if not held:
+            lock.release()
 
 
 def run_once(force, reason="scheduled"):

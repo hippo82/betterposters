@@ -17,13 +17,14 @@ from datetime import datetime, timezone
 import pytest
 import requests
 
-from app import config, db, gui, logbuf, main
+from app import btttr, config, db, gui, jellyfin, logbuf, main
 
 from tests.support import fetch_all
 
 SECRET_KEY = "real-api-key"
 SECRET_TOKEN = "real-api-token"
 HDR = {"X-Requested-With": "betterposters-gui"}
+REAL_FETCH_POSTER = btttr.fetch_poster
 
 
 def now():
@@ -62,11 +63,16 @@ class RunRecorder:
 def make_deps(db_path, dist_dir):
     run_recorder = RunRecorder()
     lock = threading.Lock()
+
+    def retry(item_id, **kwargs):
+        kwargs.setdefault("lock", lock)
+        return main.retry_item(item_id, **kwargs)
+
     deps = gui.GuiDeps(
         run_once=run_recorder,
         # Production wires main.sync_lock into both slots; the fixture does the
         # same explicitly so the 409 test can hold the lock retry_item sees.
-        retry_item=lambda item_id: main.retry_item(item_id, lock=lock),
+        retry_item=retry,
         sync_lock=lock,
         last_result={"updated": 2, "errors": 0},
         progress_getter=lambda: {
@@ -160,6 +166,25 @@ def seed_retry_row(db_path, item_id="m1", imdb_id="tt1", tag="t1"):
         db.mark_error(conn, item_id, "btttr.cc source returned an error")
     finally:
         conn.close()
+
+
+def wait_for_retry(timeout=3.0):
+    """Wait until the background retry has published its final progress."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if main.progress["reason"] == "gui-retry" and not main.progress["running"]:
+            return
+        time.sleep(0.005)
+    pytest.fail("the background retry did not finish")
+
+
+class PosterSession:
+    """Minimal requests session for the real btttr.fetch_poster code path."""
+
+    def get(self, url, headers=None, timeout=None):
+        return types.SimpleNamespace(
+            status_code=200, content=b"jpg", headers={"ETag": '"e2"'}
+        )
 
 
 def test_status_shape_and_settings_redaction(client, gui_server):
@@ -594,12 +619,7 @@ def test_retry_forces_upload_when_tag_matches(client, gui_server, run_env, db_pa
     env = run_env(
         items=[jellyfin_item()],
         fresh_tags={"m1": "t1"},
-        # A conditional GET would replay the old state (304 for the stored ETag,
-        # and the matching tag would then skip); only the forced, unconditional
-        # fetch yields new bytes.
-        posters=lambda imdb_id, etag: (
-            ("unchanged", None, '"e1"') if etag else ("changed", b"jpg", '"e2"')
-        ),
+        posters=lambda imdb_id, etag: ("changed", b"jpg", '"e2"'),
     )
 
     response = client.post(
@@ -608,6 +628,7 @@ def test_retry_forces_upload_when_tag_matches(client, gui_server, run_env, db_pa
 
     assert response.status_code == 202
     assert response.json() == {"status": "retry started"}
+    wait_for_retry()
     assert env.calls["fetch"] == [("tt1", None)]
     assert env.calls["upload"] == [("m1", b"jpg")]
     # the success must clear the error state, so the retry built the item from
@@ -617,7 +638,134 @@ def test_retry_forces_upload_when_tag_matches(client, gui_server, run_env, db_pa
     assert main.progress["total"] == 1
     assert main.progress["processed"] == 1
     assert main.progress["running"] is False
+    assert main.progress["reason"] == "gui-retry"
     assert main.last_result["updated"] is None
+
+
+def test_retry_returns_before_the_upload_finishes(
+    client, gui_server, run_env, db_path, monkeypatch
+):
+    """The 202 must not wait for the slow part of the retry."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    seed_retry_row(db_path)
+    run_env(
+        items=[jellyfin_item()],
+        fresh_tags={"m1": "t1"},
+        posters=lambda imdb_id, etag: ("changed", b"jpg", '"e2"'),
+    )
+    upload_started = threading.Event()
+    upload_release = threading.Event()
+
+    def blocking_upload(item_id, data):
+        upload_started.set()
+        upload_release.wait(5)
+        return True
+
+    monkeypatch.setattr(jellyfin, "upload_image", blocking_upload)
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(
+                client.post,
+                f"{gui_server.url}/api/items/m1/refresh",
+                headers=HDR,
+                timeout=5,
+            )
+            assert upload_started.wait(2)
+            response = future.result(timeout=1)
+            assert response.status_code == 202
+            assert not upload_release.is_set()
+    finally:
+        upload_release.set()
+
+    wait_for_retry()
+
+
+def test_retry_clears_the_source_cache(
+    client, gui_server, run_env, db_path, monkeypatch
+):
+    """A cached source error must not short-circuit a forced retry."""
+    seed_retry_row(db_path)
+    env = run_env(
+        items=[jellyfin_item()],
+        fresh_tags={"m1": "t1"},
+    )
+    # Exercise the real cache-aware fetch_poster (run_env replaced it), with a
+    # fake transport behind it.
+    monkeypatch.setattr(btttr, "fetch_poster", REAL_FETCH_POSTER)
+    monkeypatch.setattr(btttr, "_session", lambda: PosterSession())
+    with btttr._cache_lock:
+        btttr._cache[("tt1", None)] = ("error", None, None)
+
+    response = client.post(
+        f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 202
+    wait_for_retry()
+    assert env.calls["upload"] == [("m1", b"jpg")]
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [(None,)]
+
+
+def test_retry_jellyfin_unavailable_is_502(client, gui_server, run_env, db_path):
+    seed_retry_row(db_path)
+    run_env(items=None)
+    gui_server.deps.retry_async = False
+
+    response = client.post(
+        f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 502
+    assert response.json() == {"error": "Jellyfin library unavailable"}
+
+
+def test_retry_source_error_is_502_and_recorded(client, gui_server, run_env, db_path):
+    seed_retry_row(db_path)
+    run_env(
+        items=[jellyfin_item()],
+        fresh_tags={"m1": "t1"},
+        posters=lambda imdb_id, etag: ("error", None, None),
+    )
+    gui_server.deps.retry_async = False
+
+    response = client.post(
+        f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 502
+    assert response.json() == {"error": "btttr.cc source returned an error"}
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [
+        ("btttr.cc source returned an error",)
+    ]
+
+
+def test_retry_upstream_exception_is_502(client, gui_server, db_path):
+    seed_retry_row(db_path)
+    gui_server.deps.retry_async = False
+
+    def explode(item_id, **kwargs):
+        raise ValueError("Jellyfin returned a non-JSON body")
+
+    gui_server.deps.retry_item = explode
+
+    response = client.post(
+        f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 502
+    assert response.json() == {"error": "Jellyfin returned a non-JSON body"}
+
+
+def test_retry_without_a_collaborator_is_503(client, gui_server):
+    gui_server.deps.retry_item = None
+
+    response = client.post(
+        f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 503
 
 
 def test_retry_unknown_item_is_404(client, gui_server, run_env):
@@ -642,3 +790,16 @@ def test_retry_while_run_holds_lock_is_409(client, gui_server, run_env):
 
     assert response.status_code == 409
     assert response.json() == {"error": "run in progress"}
+
+
+def test_run_does_not_treat_a_string_false_as_force(client, gui_server):
+    response = client.post(
+        f"{gui_server.url}/api/run",
+        json={"force": "false"},
+        headers=HDR,
+        timeout=5,
+    )
+
+    assert response.status_code == 202
+    assert gui_server.deps.calls.wait(2)
+    assert gui_server.deps.calls.calls == [(False, "gui")]
