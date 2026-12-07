@@ -1,6 +1,8 @@
+import types
+
 import pytest
 
-from app import btttr, config
+from app import btttr, config, jellyfin
 
 from tests.support import FakeSession
 
@@ -35,3 +37,9 @@ def reset_btttr_cache():
     btttr.clear_cache()
     yield
     btttr.clear_cache()
+
+
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch):
+    """Keep retry loops (jellyfin.get_fresh_tag) instant in tests."""
+    monkeypatch.setattr(jellyfin, "time", types.SimpleNamespace(sleep=lambda s: None))
