@@ -536,6 +536,8 @@ on:
 jobs:
   pytest:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -544,6 +546,14 @@ jobs:
       - run: pip install pytest requests python-dotenv
       - run: pytest -q
 ```
+
+The YAML was checked once when written by parsing it:
+
+```bash
+python -c "import yaml; yaml.safe_load(open('.github/workflows/tests.yml')); print('yaml ok')"
+```
+
+PyYAML exists only in the local environment and is not a declared dependency, so this parse check is a one-off and is not repeated in Step 4.
 
 - [ ] **Step 2: Add the README section**
 
@@ -561,10 +571,10 @@ uv run --no-sync pytest -q
 
 On a fresh clone `--no-sync` is harmless — there is no project environment to
 sync. It is passed so that running from a directory that holds the local,
-gitignored `pyproject.toml` does not resync the venv and drop the packages
-installed above. CI (`.github/workflows/tests.yml`) runs
-`pip install pytest requests python-dotenv` followed by `pytest -q` on every
-push and pull request.
+gitignored `pyproject.toml` avoids a resolve/sync against that manifest, which
+needs the registry and can rewrite the venv. CI
+(`.github/workflows/tests.yml`) runs `pip install pytest requests python-dotenv`
+followed by `pytest -q` on every push and pull request.
 ```
 
 - [ ] **Step 3: Copy the documents**
@@ -577,18 +587,15 @@ cp .plans/2026-12-07-test-suite.md docs/plans/2026-12-07-test-suite.md
 
 `.plans/` stays in place (it is excluded via `.git/info/exclude`) and is not published.
 
-- [ ] **Step 4: Verify the workflow locally**
+- [ ] **Step 4: Verify the suite still passes**
 
-Run: `pip install` is not repeated locally; instead validate the YAML parses and the suite still passes from a clean checkout state:
+The virtual environment already exists from Tasks 1–6. From the repo root:
 
 ```bash
-uv venv
-uv pip install pytest requests python-dotenv
-uv run --no-sync python -c "import yaml,sys; yaml.safe_load(open('.github/workflows/tests.yml')); print('yaml ok')"
 uv run --no-sync pytest -q
 ```
 
-Expected: `yaml ok` and `86 passed`.
+Expected: `86 passed`.
 
 - [ ] **Step 5: Commit**
 

@@ -183,10 +183,10 @@ uv run --no-sync pytest -q
 
 On a fresh clone `--no-sync` is harmless — there is no project environment to
 sync. It is passed so that running from a directory that holds the local,
-gitignored `pyproject.toml` does not resync the venv and drop the packages
-installed above. CI (`.github/workflows/tests.yml`) runs
-`pip install pytest requests python-dotenv` followed by `pytest -q` on every
-push and pull request.
+gitignored `pyproject.toml` avoids a resolve/sync against that manifest, which
+needs the registry and can rewrite the venv. CI
+(`.github/workflows/tests.yml`) runs `pip install pytest requests python-dotenv`
+followed by `pytest -q` on every push and pull request.
 
 ## Acknowledgments
 
