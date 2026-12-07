@@ -33,3 +33,18 @@ API_GLOBAL_REFRESH_LIMIT = int(os.getenv("API_GLOBAL_REFRESH_LIMIT", "20") or 20
 API_STATUS_RATE_LIMIT = int(os.getenv("API_STATUS_RATE_LIMIT", "30") or 30)
 AUTH_FAIL_LIMIT = int(os.getenv("AUTH_FAIL_LIMIT", "5") or 5)
 AUTH_LOCKOUT_MINUTES = int(os.getenv("AUTH_LOCKOUT_MINUTES", "10") or 10)
+
+# --- Web GUI ("" = GUI disabled) ---
+GUI_PORT = os.getenv("GUI_PORT", "")
+GUI_BIND = os.getenv("GUI_BIND", "0.0.0.0")
+# built SPA directory; docker copies web/dist here, next to the root main.py
+GUI_DIST = os.getenv(
+    "GUI_DIST",
+    os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "gui_dist"
+    ),
+)
+# extra same-origin allowance for the vite dev server (empty = none)
+GUI_DEV_ORIGIN = os.getenv("GUI_DEV_ORIGIN", "")
+# Host header allowlist: the DNS-rebinding guard. Compared with and without the port.
+GUI_ALLOWED_HOSTS = os.getenv("GUI_ALLOWED_HOSTS", "localhost,127.0.0.1,[::1]")

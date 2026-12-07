@@ -77,6 +77,16 @@ class LogBuffer:
         with self._lock:
             return len(self._entries)
 
+    @property
+    def oldest_id(self) -> int | None:
+        """Id of the oldest retained entry, or ``None`` when the buffer is empty.
+
+        A client whose cursor fell out of the ring resets to this id instead of
+        to 0, so it does not re-request ids that are no longer retained.
+        """
+        with self._lock:
+            return self._entries[0]["id"] if self._entries else None
+
     def add(
         self,
         level: str,

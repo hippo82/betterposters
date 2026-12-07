@@ -1,0 +1,356 @@
+"""Tests for app.gui over real HTTP sockets on the loopback interface.
+
+Level: integration. The unit of interest is the full handler stack - Host
+guard, query parsing, SQLite reads, log-buffer windowing and static-file
+serving - so the server runs for real and ``requests`` is the client. Only the
+collaborators injected through ``GuiDeps`` are fakes; the database and the log
+buffer are the real implementations over ``tmp_path``.
+"""
+
+import http.server
+import threading
+import time
+import types
+from datetime import datetime, timezone
+
+import pytest
+import requests
+
+from app import config, db, gui, logbuf
+
+SECRET_KEY = "real-api-key"
+SECRET_TOKEN = "real-api-token"
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def new_client():
+    """A requests session that never routes loopback traffic through a proxy."""
+    session = requests.Session()
+    session.trust_env = False
+    return session
+
+
+@pytest.fixture
+def client():
+    session = new_client()
+    yield session
+    session.close()
+
+
+def make_deps(db_path, dist_dir):
+    return gui.GuiDeps(
+        run_once=None,
+        retry_item=None,
+        sync_lock=threading.Lock(),
+        last_result={"updated": 2, "errors": 0},
+        progress_getter=lambda: {
+            "running": False,
+            "phase": None,
+            "total": 0,
+            "processed": 0,
+            "started_at": None,
+            "reason": None,
+        },
+        start_time=time.monotonic(),
+        db_path=db_path,
+        log_buffer=logbuf.LogBuffer(),
+        settings={
+            "server_url": "http://jellyfin.invalid",
+            "run_interval_minutes": 60,
+            "poster_lang": "en",
+            "update_seasons": True,
+            "check_workers": 10,
+            "api_port": None,
+            "gui_port": 8081,
+            "gui_bind": "127.0.0.1",
+            "api_key": SECRET_KEY,
+            "api_token": SECRET_TOKEN,
+        },
+        dist_dir=dist_dir,
+    )
+
+
+@pytest.fixture
+def gui_server(db_path, tmp_path):
+    """Run the real GUI handler on 127.0.0.1:<ephemeral port>."""
+    assert config.DB_PATH == db_path
+    deps = make_deps(db_path, str(tmp_path / "dist"))
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), gui.GuiHandler)
+    httpd.deps = deps
+    # a short poll interval keeps shutdown() under 10 ms per test
+    thread = threading.Thread(
+        target=httpd.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
+    thread.start()
+    try:
+        yield types.SimpleNamespace(
+            url=f"http://127.0.0.1:{httpd.server_address[1]}",
+            deps=deps,
+        )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def seed(db_path, *names):
+    """Create the schema and write one named Movie row per name."""
+    conn = db.init_db()
+    try:
+        db.upsert_items(
+            conn,
+            [
+                {
+                    "Id": f"id-{index}",
+                    "Name": name,
+                    "Type": "Movie",
+                    "ProviderIds": {},
+                }
+                for index, name in enumerate(names)
+            ],
+        )
+    finally:
+        conn.close()
+
+
+def test_status_shape_and_settings_redaction(client, gui_server):
+    body = client.get(f"{gui_server.url}/api/status", timeout=5).json()
+
+    assert set(body) == {"last_result", "progress", "gui_version", "uptime_seconds"}
+    assert body["last_result"] == {"updated": 2, "errors": 0}
+    assert isinstance(body["uptime_seconds"], int)
+    assert body["gui_version"] == "dev"  # no built assets in this fixture
+
+    response = client.get(f"{gui_server.url}/api/settings", timeout=5)
+    settings = response.json()
+
+    assert settings["api_key"] == "***"
+    assert settings["api_token"] == "***"
+    assert SECRET_KEY not in response.text
+    assert SECRET_TOKEN not in response.text
+    assert settings["server_url"] == "http://jellyfin.invalid"
+    assert settings["run_interval_minutes"] == 60
+
+
+def test_items_route_passes_filters(client, gui_server, db_path):
+    seed(db_path, "Alien", "Zulu", "Mike")
+
+    response = client.get(
+        f"{gui_server.url}/api/items",
+        params={"q": "al", "limit": 1},
+        timeout=5,
+    )
+    body = response.json()
+
+    assert response.headers["Content-Type"] == "application/json"
+    assert body["total"] == 1
+    assert len(body["items"]) == 1
+    assert body["items"][0]["name"] == "Alien"
+    assert body["offset"] == 0
+    assert body["limit"] == 1
+
+
+@pytest.mark.parametrize(
+    "params,expected",
+    [
+        pytest.param({}, (0, 50), id="defaults"),
+        pytest.param({"limit": "1000"}, (0, 200), id="limit-capped"),
+        pytest.param({"limit": "0"}, (0, 1), id="limit-floor"),
+        pytest.param({"offset": "-5"}, (0, 50), id="offset-floor"),
+        pytest.param({"offset": "2"}, (2, 50), id="offset-passed"),
+        pytest.param({"limit": "nope"}, (0, 50), id="invalid-falls-back"),
+    ],
+)
+def test_items_pagination_is_bounded(client, gui_server, db_path, params, expected):
+    seed(db_path, "A", "B", "C")
+
+    body = client.get(f"{gui_server.url}/api/items", params=params, timeout=5).json()
+
+    assert (body["offset"], body["limit"]) == expected
+
+
+def test_logs_route_tail_shape(client, gui_server):
+    gui_server.deps.log_buffer.add("INFO", "stdout", "hello", now())
+
+    body = client.get(
+        f"{gui_server.url}/api/logs", params={"after": 0}, timeout=5
+    ).json()
+
+    assert body["entries"][0]["message"] == "hello"
+    assert body["next_after"] > 0
+    assert body["oldest_id"] == body["entries"][0]["id"]
+    assert body["truncated"] is False
+
+
+def test_logs_empty_buffer_reports_no_oldest(client, gui_server):
+    body = client.get(f"{gui_server.url}/api/logs", timeout=5).json()
+
+    assert body == {
+        "entries": [],
+        "truncated": False,
+        "next_after": 0,
+        "oldest_id": None,
+    }
+
+
+def test_logs_reports_oldest_and_reset_cursor_when_truncated(client, gui_server):
+    gui_server.deps.log_buffer = logbuf.LogBuffer(maxlen=2)
+    first = gui_server.deps.log_buffer.add("INFO", "stdout", "m0", now())
+    for index in range(1, 3):
+        gui_server.deps.log_buffer.add("INFO", "stdout", f"m{index}", now())
+
+    body = client.get(
+        f"{gui_server.url}/api/logs", params={"after": 0}, timeout=5
+    ).json()
+
+    assert body["truncated"] is True
+    assert [entry["message"] for entry in body["entries"]] == ["m1", "m2"]
+    # the cursor the SPA resets to is the oldest retained id, never 0
+    assert body["oldest_id"] == first + 1
+    assert body["next_after"] == first + 2
+
+
+def test_logs_passes_level_filter(client, gui_server):
+    gui_server.deps.log_buffer.add("INFO", "stdout", "info", now())
+    gui_server.deps.log_buffer.add("WARNING", "x", "warn", now())
+
+    body = client.get(
+        f"{gui_server.url}/api/logs", params={"level": "warning"}, timeout=5
+    ).json()
+
+    assert [entry["level"] for entry in body["entries"]] == ["WARNING"]
+
+
+@pytest.mark.parametrize("path", ["/api/status", "/items/anything", "/"])
+def test_alien_host_is_rejected(client, gui_server, path):
+    response = client.get(
+        f"{gui_server.url}{path}",
+        headers={"Host": "attacker.example"},
+        timeout=5,
+    )
+
+    assert response.status_code == 421
+    assert response.json() == {"error": "misdirected request"}
+
+
+def test_alien_host_is_rejected_on_other_verbs(client, gui_server):
+    response = client.post(
+        f"{gui_server.url}/api/status",
+        headers={"Host": "attacker.example"},
+        timeout=5,
+    )
+
+    assert response.status_code == 421
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "[::1]"])
+def test_allowed_hosts_accepted_with_port(client, gui_server, host):
+    port = gui_server.url.rsplit(":", 1)[1]
+
+    response = client.get(
+        f"{gui_server.url}/api/status",
+        headers={"Host": f"{host}:{port}"},
+        timeout=5,
+    )
+
+    assert response.status_code == 200
+
+
+def test_missing_dist_returns_503_with_build_hint(client, gui_server):
+    gui_server.deps.dist_dir = "/nonexistent"
+
+    response = client.get(f"{gui_server.url}/", timeout=5)
+
+    assert response.status_code == 503
+    assert "pnpm" in response.text
+    # the JSON API is independent of the static build
+    assert client.get(f"{gui_server.url}/api/status", timeout=5).status_code == 200
+
+
+def test_static_asset_content_type_and_no_cache(client, gui_server, tmp_path):
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "assets" / "app.js").write_text("console.log('hi')")
+    gui_server.deps.dist_dir = str(tmp_path)
+
+    response = client.get(f"{gui_server.url}/assets/app.js", timeout=5)
+
+    assert response.status_code == 200
+    assert response.text == "console.log('hi')"
+    assert "javascript" in response.headers["Content-Type"]
+    assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_spa_fallback_serves_index(client, gui_server, tmp_path):
+    (tmp_path / "index.html").write_text("<div id=root>")
+    gui_server.deps.dist_dir = str(tmp_path)
+
+    assert "id=root" in client.get(f"{gui_server.url}/items/anything", timeout=5).text
+    assert "id=root" in client.get(f"{gui_server.url}/", timeout=5).text
+
+
+def test_unknown_api_path_returns_404_json(client, gui_server):
+    response = client.get(f"{gui_server.url}/api/nope", timeout=5)
+
+    assert response.status_code == 404
+    assert response.json() == {"error": "not found"}
+    assert response.headers["Content-Type"] == "application/json"
+
+
+def test_unsupported_method_returns_405(client, gui_server):
+    response = client.post(f"{gui_server.url}/api/status", timeout=5)
+
+    assert response.status_code == 405
+    assert response.headers["Allow"] == "GET"
+
+
+def test_static_paths_cannot_escape_dist(client, gui_server, tmp_path):
+    (tmp_path / "index.html").write_text("<div id=root>")
+    (tmp_path.parent / "secret.txt").write_text("outside")
+    gui_server.deps.dist_dir = str(tmp_path)
+
+    response = client.get(f"{gui_server.url}/%2e%2e/secret.txt", timeout=5)
+
+    assert response.status_code == 200
+    assert "outside" not in response.text
+
+
+def test_settings_snapshot_reads_config(monkeypatch):
+    monkeypatch.setattr(config, "SERVER_URL", "http://jellyfin.test")
+    monkeypatch.setattr(config, "API_KEY", "key")
+    monkeypatch.setattr(config, "GUI_PORT", "8081")
+
+    snapshot = gui.settings_snapshot()
+
+    assert snapshot["server_url"] == "http://jellyfin.test"
+    assert snapshot["api_key"] == "key"
+    assert snapshot["gui_port"] == 8081
+    assert {
+        "run_interval_minutes",
+        "poster_lang",
+        "update_seasons",
+        "check_workers",
+        "api_port",
+        "api_key",
+        "api_token",
+    } <= set(snapshot)
+
+
+def test_start_gui_server_serves_status(db_path, tmp_path):
+    server = gui.start_gui_server(
+        make_deps(db_path, str(tmp_path)), port=0, bind="127.0.0.1"
+    )
+    session = new_client()
+    try:
+        port = server.server_address[1]
+        response = session.get(f"http://127.0.0.1:{port}/api/status", timeout=5)
+    finally:
+        session.close()
+        server.shutdown()
+        server.server_close()
+
+    assert response.status_code == 200

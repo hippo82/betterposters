@@ -412,6 +412,13 @@ def main():
     )
     args = parser.parse_args()
 
+    if config.GUI_PORT and config.RUN_INTERVAL_MINUTES <= 0:
+        logger.warning(
+            "GUI_PORT is set but RUN_INTERVAL_MINUTES=%s: the web GUI is not "
+            "started (one-shot mode exits after the run).",
+            config.RUN_INTERVAL_MINUTES,
+        )
+
     if config.RUN_INTERVAL_MINUTES > 0:
         print(f"Continuous mode: update every {config.RUN_INTERVAL_MINUTES} min.")
         if config.API_PORT:
@@ -426,6 +433,32 @@ def main():
                 ), port=int(config.API_PORT))
             except OSError as e:
                 print(f"Warning: could not start API server: {e}")
+
+        if config.GUI_PORT:
+            # load the GUI lazily: with GUI_PORT unset no GUI code runs at all
+            from . import logbuf
+            from .gui import GuiDeps, settings_snapshot, start_gui_server
+
+            log_buffer = logbuf.LogBuffer()
+            # install once, before the server can accept a request
+            logbuf.install(log_buffer)
+            try:
+                start_gui_server(
+                    GuiDeps(
+                        run_once=run_once,
+                        retry_item=None,  # the retry route arrives in Task 5
+                        sync_lock=sync_lock,
+                        last_result=last_result,
+                        progress_getter=lambda: progress,
+                        start_time=START_TIME,
+                        db_path=config.DB_PATH,
+                        log_buffer=log_buffer,
+                        settings=settings_snapshot(),
+                        dist_dir=config.GUI_DIST,
+                    )
+                )
+            except OSError as e:
+                print(f"Warning: could not start GUI server: {e}")
 
     while not shutdown_event.is_set():
         reason = "force" if args.force else "scheduled"
