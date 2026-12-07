@@ -8,7 +8,7 @@ outcome: the return code, the recordings, the SQLite rows and last_result.
 import logging
 from datetime import datetime, timezone
 
-from app import db, main
+from app import config, db, main
 
 from tests.support import fetch_all
 
@@ -24,6 +24,9 @@ def item(item_id, itype="Movie", imdb=None, name="Item"):
 
 
 def seed(db_path, item_id, imdb_id, image_tag, etag):
+    # Guard the fixture wiring: db.init_db() reads config.DB_PATH, so a row must
+    # land in the path this test later queries.
+    assert config.DB_PATH == db_path
     conn = db.init_db()
     db.save_poster(conn, item_id, imdb_id, image_tag, etag)
     conn.close()
@@ -48,6 +51,7 @@ def test_new_item_is_uploaded(run_env, db_path):
         ("tt1", '"e1"')
     ]
     assert main.last_result["updated"] == 1
+    assert main.last_result["updated_movies"] == 1
 
 
 def test_new_item_records_fresh_tag(run_env, db_path):
@@ -76,13 +80,14 @@ def test_unchanged_and_same_tag_is_skipped(run_env, db_path):
     assert env.calls["upload"] == []
     assert main.last_result["skipped"] == 1
     assert main.last_result["updated"] == 0
+    assert main.last_result["skipped_movies"] == 1
 
 
 def test_unchanged_but_tag_changed_is_restored(run_env, db_path):
-    seed(db_path, "m1", "tt1", "t1", "e1")
+    seed(db_path, "m1", "tt1", "t1", '"e1"')
     responses = iter(
         [
-            ("unchanged", None, "e1"),
+            ("unchanged", None, '"e1"'),
             ("changed", b"restored", '"e2"'),
         ]
     )
@@ -94,9 +99,43 @@ def test_unchanged_but_tag_changed_is_restored(run_env, db_path):
 
     assert main.run_once(False) == 0
 
-    assert env.calls["fetch"] == [("tt1", "e1"), ("tt1", None)]
+    assert env.calls["fetch"] == [("tt1", '"e1"'), ("tt1", None)]
     assert env.calls["upload"] == [("m1", b"restored")]
     assert main.last_result["updated"] == 1
+    # The restore branch must persist the new Jellyfin tag, otherwise every
+    # later run sees db_tag != current_tag and restores the same poster again.
+    # The ETag stays db_etag ('"e1"'): the first request returned 304 for that
+    # exact ETag, so the source had not changed; the unconditional refetch
+    # cannot return a different ETag except under a race.
+    assert fetch_all(db_path, "SELECT image_tag, source_etag FROM posters") == [
+        ("t9", '"e1"')
+    ]
+
+
+def test_restore_upload_failure_keeps_the_row_unchanged(run_env, db_path, caplog):
+    seed(db_path, "m1", "tt1", "t1", '"e1"')
+    responses = iter(
+        [
+            ("unchanged", None, '"e1"'),
+            ("changed", b"restored", '"e2"'),
+        ]
+    )
+    run_env(
+        items=[item("m1", imdb="tt1")],
+        fresh_tags={"m1": "t9"},
+        posters=lambda imdb_id, etag: next(responses),
+        upload_ok=False,
+    )
+
+    with caplog.at_level(logging.ERROR):
+        assert main.run_once(False) == 1
+
+    assert main.last_result["errors"] == 1
+    # A restore that never reached Jellyfin must not be recorded.
+    assert fetch_all(
+        db_path, "SELECT imdb_id, image_tag, source_etag FROM posters"
+    ) == [("tt1", "t1", '"e1"')]
+    assert "restore upload failed" in caplog.text
 
 
 def test_source_error_counts_as_error_for_movie(run_env, caplog):
@@ -129,6 +168,32 @@ def test_source_error_counts_as_skipped_for_season(run_env, caplog):
     assert "Update failed" not in caplog.text
 
 
+def test_series_type_counters_are_reported(run_env, db_path):
+    seed(db_path, "s2", "tt2", "t2", '"e2"')
+    run_env(
+        items=[
+            item("s1", itype="Series", imdb="tt1"),
+            item("s2", itype="Series", imdb="tt2"),
+            item("s3", itype="Series", imdb="tt3"),
+        ],
+        fresh_tags={"s1": "v1", "s2": "t2", "s3": "v3"},
+        posters=lambda imdb_id, etag: {
+            "tt1": ("changed", b"new", '"e1"'),
+            "tt2": ("unchanged", None, etag),
+            "tt3": ("error", None, None),
+        }[imdb_id],
+    )
+
+    assert main.run_once(False) == 1
+
+    assert main.last_result["updated_series"] == 1
+    assert main.last_result["skipped_series"] == 1
+    assert main.last_result["errors_series"] == 1
+    assert main.last_result["updated"] == 1
+    assert main.last_result["skipped"] == 1
+    assert main.last_result["errors"] == 1
+
+
 def test_item_without_imdb_is_ignored(run_env, db_path):
     seed(db_path, "m1", "tt1", "t1", "e1")
     env = run_env(
@@ -158,6 +223,9 @@ def test_force_fetches_without_etag(run_env, db_path):
     assert env.calls["fetch"] == [("tt1", None)]
     assert env.calls["upload"] == [("m1", b"x")]
     assert main.last_result["updated"] == 1
+    assert fetch_all(db_path, "SELECT image_tag, source_etag FROM posters") == [
+        ("t1", '"e2"')
+    ]
 
 
 def test_force_logs_error_when_upload_fails(run_env, db_path, caplog):
