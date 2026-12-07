@@ -20,7 +20,7 @@
 - Python 3.13; pytest only, no `responses`, `respx`, `pytest-mock` or coverage plugins. `pytest` is installed into the project venv with `uv pip install pytest` (never system pip).
 - The dev dependency group goes in `pyproject.toml`, which is gitignored in this repo — the edit is local-only by design.
 - Work happens on branch `tests/test-suite`. Do not push and do not merge.
-- The whole suite must pass offline with `uv run pytest -q`.
+- The whole suite must pass offline with `uv run --no-sync pytest -q`.
 
 ## Review Focus
 
@@ -157,7 +157,7 @@ def test_log_api_request_separates_rows_and_swallows_errors(db_path, tmp_path, m
 
 - [ ] **Step 4: Run and verify**
 
-Run: `uv run pytest -q`
+Run: `uv run --no-sync pytest -q`
 Expected: `6 passed`. If a test fails, the failure is either a wrong assumption in the test or a real defect — report it, do not edit `app/`.
 
 - [ ] **Step 5: Commit**
@@ -221,8 +221,8 @@ def test_empty_numeric_env_falls_back_to_int_defaults(monkeypatch, tmp_path):
 
 - [ ] **Step 2: Run and verify**
 
-Run: `uv run pytest -q tests/test_config.py`
-Expected: `7 passed` (4 functions, one parametrized four times). Then run the whole suite to confirm the reloaded module did not leak into Task 1's tests: `uv run pytest -q` → `13 passed`.
+Run: `uv run --no-sync pytest -q tests/test_config.py`
+Expected: `7 passed` (4 functions, one parametrized four times). Then run the whole suite to confirm the reloaded module did not leak into Task 1's tests: `uv run --no-sync pytest -q` → `13 passed`.
 
 - [ ] **Step 3: Commit**
 
@@ -277,7 +277,7 @@ def fake(monkeypatch):
 
 - [ ] **Step 3: Run and verify**
 
-Run: `uv run pytest -q tests/test_btttr.py` → `9 passed` (one parametrized twice). Then `uv run pytest -q` → `22 passed`.
+Run: `uv run --no-sync pytest -q tests/test_btttr.py` → `9 passed` (one parametrized twice). Then `uv run --no-sync pytest -q` → `22 passed`.
 
 - [ ] **Step 4: Commit**
 
@@ -347,7 +347,7 @@ def item(item_id, itype="Movie", name="X", imdb=None, series_id=None, index=1, t
 
 - [ ] **Step 3: Run and verify**
 
-Run: `uv run pytest -q tests/test_jellyfin.py` → `19 passed`. Then `uv run pytest -q` → `41 passed`.
+Run: `uv run --no-sync pytest -q tests/test_jellyfin.py` → `19 passed`. Then `uv run --no-sync pytest -q` → `41 passed`.
 
 - [ ] **Step 4: Commit**
 
@@ -422,7 +422,7 @@ Seed helper: `seed(db_path, item_id, image_tag, etag)` reuses `db.init_db()`.
 
 - [ ] **Step 3: Run and verify**
 
-Run: `uv run pytest -q tests/test_main_run_once.py` → `22 passed`. Then `uv run pytest -q` → `63 passed`.
+Run: `uv run --no-sync pytest -q tests/test_main_run_once.py` → `22 passed`. Then `uv run --no-sync pytest -q` → `63 passed`.
 
 - [ ] **Step 4: Commit**
 
@@ -502,7 +502,7 @@ def server():
 
 - [ ] **Step 3: Run and verify**
 
-Run: `uv run pytest -q tests/test_api.py` → `23 passed`. Then `uv run pytest -q` → `86 passed`. Confirm no `betterposters.db` mtime change: `git status --short` shows only `tests/`.
+Run: `uv run --no-sync pytest -q tests/test_api.py` → `23 passed`. Then `uv run --no-sync pytest -q` → `86 passed`. Confirm no `betterposters.db` mtime change: `git status --short` shows only `tests/`.
 
 - [ ] **Step 4: Commit**
 
@@ -550,14 +550,21 @@ jobs:
 ```markdown
 ## Tests
 
-The suite runs offline (no Jellyfin or btttr.cc access required):
+The suite runs offline (no Jellyfin or btttr.cc access required). From a fresh
+clone, which has no virtual environment and no published project manifest:
 
 ```bash
-uv pip install pytest     # once
-uv run pytest -q
+uv venv
+uv pip install pytest requests python-dotenv
+uv run --no-sync pytest -q
 ```
 
-CI runs the same command on every push (`.github/workflows/tests.yml`).
+On a fresh clone `--no-sync` is harmless — there is no project environment to
+sync. It is passed so that running from a directory that holds the local,
+gitignored `pyproject.toml` does not resync the venv and drop the packages
+installed above. CI (`.github/workflows/tests.yml`) runs
+`pip install pytest requests python-dotenv` followed by `pytest -q` on every
+push and pull request.
 ```
 
 - [ ] **Step 3: Copy the documents**
@@ -575,8 +582,10 @@ cp .plans/2026-12-07-test-suite.md docs/plans/2026-12-07-test-suite.md
 Run: `pip install` is not repeated locally; instead validate the YAML parses and the suite still passes from a clean checkout state:
 
 ```bash
-uv run python -c "import yaml,sys; yaml.safe_load(open('.github/workflows/tests.yml')); print('yaml ok')"
-uv run pytest -q
+uv venv
+uv pip install pytest requests python-dotenv
+uv run --no-sync python -c "import yaml,sys; yaml.safe_load(open('.github/workflows/tests.yml')); print('yaml ok')"
+uv run --no-sync pytest -q
 ```
 
 Expected: `yaml ok` and `86 passed`.
@@ -604,6 +613,6 @@ empty `Imdb` string (Task 5), seasons-only library (Task 5), 200 without `ETag` 
 
 ## Notes for the executor
 
-- Run `uv run pytest -q` after every task; a task is not done until the cumulative count matches the number stated in it.
+- Run `uv run --no-sync pytest -q` after every task; a task is not done until the cumulative count matches the number stated in it.
 - Any test that fails on first run means either a wrong assumption or a real defect in `app/`. Stop and report, do not "fix" the app.
 - Do not commit `pyproject.toml` (gitignored) and do not push the branch.
