@@ -169,6 +169,17 @@ Cloudflare; `/health` stays loopback-only for the Docker healthcheck.
 | `.github/workflows/docker.yml`  | Builds & pushes the image to GHCR on every push    |
 | `.env.example`                  | Template for `.env`                                |
 
+## Tests
+
+The suite runs offline (no Jellyfin or btttr.cc access required):
+
+```bash
+uv pip install pytest     # once
+uv run pytest -q
+```
+
+CI runs the same command on every push (`.github/workflows/tests.yml`).
+
 ## Acknowledgments
 
 This project was created with the assistance of an AI assistant.
