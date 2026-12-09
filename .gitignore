@@ -25,3 +25,9 @@ __pycache__/
 
 # IDE
 .idea/
+
+# Web GUI toolchain output
+web/node_modules/
+web/dist/
+web/.pnpm-store/
+*.tsbuildinfo
