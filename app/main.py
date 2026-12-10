@@ -301,8 +301,13 @@ def retry_item(
         try:
             try:
                 items = jellyfin.get_media_items()
-            except Exception:
-                _record_retry_failure(item_id, "Jellyfin library unreachable")
+            except Exception as exc:
+                # A None return means "unreachable"; an exception here is a
+                # response that arrived but could not be read. Keep the two
+                # reasons apart, or the row blames the network for bad JSON.
+                _record_retry_failure(
+                    item_id, f"Jellyfin response unreadable: {exc}"[:200]
+                )
                 raise
             if items is None:
                 reason = "Jellyfin library unreachable"

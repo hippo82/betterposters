@@ -151,6 +151,41 @@ curl -X POST http://localhost:8080/refresh -H "X-API-Token: your-api-token"
 The refresh endpoint is intended to be exposed through your reverse proxy /
 Cloudflare; `/health` stays loopback-only for the Docker healthcheck.
 
+## Web GUI
+
+A local console served by the same process, on its own port, for looking at
+what the container is doing:
+
+- **Status** — the last run (counts by movie/series, duration, start time, next
+  scheduled run) and live progress while a run is in flight.
+- **Library** — the poster state table (`name`, `type`, IMDb id, image tag, last
+  update, last error) with search and filters, and a per-row **Retry** button
+  that force-refreshes one item.
+- **Logs** — a tail of the process log with a level filter.
+- **Settings** — the effective configuration, **read-only** (secrets redacted).
+
+Enable it with `GUI_PORT` (the compose files already set it to `8081`):
+
+```env
+GUI_PORT=8081
+```
+
+Open <http://127.0.0.1:8081>. **The GUI has no authentication**, so the compose
+files publish it on host loopback only — `127.0.0.1:8081:8081`, not
+`8081:8081`. Do not change that mapping to a public interface or route it
+through a reverse proxy; put the API behind one instead if you need remote
+access. `GUI_BIND` defaults to `127.0.0.1` outside Docker; the container sets it
+to `0.0.0.0` so the port mapping can reach it, and `GUI_ALLOWED_HOSTS` (default
+`localhost,127.0.0.1,[::1]`) rejects requests whose `Host` is not in that list.
+
+The GUI only runs in **continuous mode**: with `RUN_INTERVAL_MINUTES=0` the
+process does a single run and exits, so there is no long-lived process to serve
+it and the GUI does not start. The process logs a warning in that case.
+
+`name` and `type` in the library table are filled from Jellyfin on the first
+successful upload of an item; a row created by a failed first run shows them
+empty until a run or a retry succeeds.
+
 ## Project layout
 
 | File                            | Purpose                                            |
@@ -163,6 +198,8 @@ Cloudflare; `/health` stays loopback-only for the Docker healthcheck.
 | `app/btttr.py`                  | btttr.cc poster source (ETag)                     |
 | `app/db.py`                     | SQLite persistence                                |
 | `app/api.py`                    | Optional REST API (loaded when `API_PORT` is set) |
+| `app/gui.py`                    | Web GUI server (loaded when `GUI_PORT` is set)    |
+| `web/`                          | GUI sources (Vite + React); built into `gui_dist/` |
 | `Dockerfile`                    | Container image definition                         |
 | `docker-compose.yml`            | Run container (pulls public image from GHCR)       |
 | `docker-compose.inline.yml`     | Standalone compose with inline parameters          |

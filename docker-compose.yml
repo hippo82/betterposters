@@ -11,8 +11,14 @@ services:
     environment:
       # DB lives in the mounted directory so SQLite can create it on first run
       DB_PATH: /app/data/betterposters.db
+      # The GUI listens on all interfaces *inside* the container; the port
+      # mapping below publishes it on host loopback only.
+      GUI_PORT: "8081"
+      GUI_BIND: "0.0.0.0"
     ports:
       - "${API_PORT:-8080}:8080"
+      # Host-only: the GUI has no authentication.
+      - "127.0.0.1:${GUI_PORT:-8081}:8081"
     volumes:
       - ./data:/app/data
     restart: unless-stopped

@@ -854,7 +854,7 @@ def test_retry_real_item_non_json_is_502(
     assert response.status_code == 502
     assert response.json() == {"error": "not json"}
     assert fetch_all(db_path, "SELECT last_error FROM posters") == [
-        ("Jellyfin library unreachable",)
+        ("Jellyfin response unreadable: not json",)
     ]
 
 
