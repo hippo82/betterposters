@@ -95,10 +95,47 @@ describe("Tokens", () => {
     await user.click(screen.getByRole("button", { name: "Create token" }));
 
     expect(await screen.findByText("must not be empty")).toBeVisible();
-    expect(screen.getByLabelText("Name")).toHaveAttribute(
-      "aria-invalid",
-      "true",
+    const input = screen.getByLabelText("Name");
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    await waitFor(() => expect(input).toHaveFocus());
+  });
+
+  it("locks the form while the one-time key is open and unlocks it on Done", async () => {
+    vi.mocked(createToken).mockResolvedValue({
+      ...ACTIVE,
+      id: "tok-3",
+      name: "laptop",
+      prefix: "plainsec",
+      token: "bp_plain_secret_token",
+    });
+    const user = userEvent.setup();
+    renderTokens();
+
+    await screen.findByRole("row", { name: /home-assistant/ });
+    await user.type(screen.getByLabelText("Name"), "laptop");
+    await user.click(screen.getByRole("button", { name: "Create token" }));
+    await screen.findByText("bp_plain_secret_token");
+
+    const input = screen.getByLabelText("Name");
+    const submit = screen.getByRole("button", { name: "Create token" });
+    expect(input).toBeDisabled();
+    expect(submit).toBeDisabled();
+    expect(input).toHaveAttribute("aria-describedby", "token-name-hint");
+    expect(screen.getByText(/finish or close the key above/i)).toBeVisible();
+    expect(submit).toHaveAttribute(
+      "title",
+      "Finish or close the key above before creating another.",
     );
+
+    // A second click cannot replace the only plaintext the server will send.
+    await user.click(submit);
+    expect(createToken).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    expect(input).toBeEnabled();
+    expect(submit).toBeEnabled();
+    expect(screen.queryByText(/finish or close the key above/i))
+      .not.toBeInTheDocument();
   });
 
   it("requires a confirmation before revoking", async () => {
@@ -119,6 +156,33 @@ describe("Tokens", () => {
     await user.click(confirm);
 
     await waitFor(() => expect(revokeToken).toHaveBeenCalledWith("tok-1"));
+  });
+
+  it("disarms the confirmation on Cancel without revoking", async () => {
+    const user = userEvent.setup();
+    renderTokens();
+
+    const row = await screen.findByRole("row", { name: /home-assistant/ });
+    await user.click(
+      within(row).getByRole("button", { name: "Revoke home-assistant" }),
+    );
+    await user.click(within(row).getByRole("button", { name: "Cancel" }));
+
+    expect(revokeToken).not.toHaveBeenCalled();
+    expect(
+      within(row).queryByRole("button", { name: /confirm revoke/i }),
+    ).not.toBeInTheDocument();
+    const armed = within(row).getByRole("button", {
+      name: "Revoke home-assistant",
+    });
+    expect(armed).toHaveTextContent("Revoke");
+
+    // Arming again still requires the second click.
+    await user.click(armed);
+    await user.click(
+      within(row).getByRole("button", { name: "Cancel" }),
+    );
+    expect(revokeToken).not.toHaveBeenCalled();
   });
 
   it("keeps a revoked key listed, greyed, with no revoke action", async () => {

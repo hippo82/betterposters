@@ -396,6 +396,22 @@ export function getBackups(signal?: AbortSignal): Promise<BackupEntry[]> {
   return request<BackupEntry[]>("/api/backups", { signal });
 }
 
+/** One snapshot as bytes; `404` when a concurrent prune already removed it. */
+export async function getBackupFile(
+  name: string,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const response = await fetch(`/api/backups/${encodeURIComponent(name)}`, {
+    headers: { Accept: "application/octet-stream" },
+    signal,
+  });
+  if (!response.ok) {
+    const failure = await readFailure(response);
+    throw new ApiError(response.status, failure.message, failure.errors);
+  }
+  return response.blob();
+}
+
 /** Public API addresses, versions and the masked `curl` examples. */
 export function getInfo(signal?: AbortSignal): Promise<ApiInfo> {
   return request<ApiInfo>("/api/info", { signal });

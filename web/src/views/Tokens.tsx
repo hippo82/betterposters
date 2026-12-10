@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import {
   ApiError,
   type ApiToken,
@@ -97,16 +97,12 @@ function RevokeControl({ token }: { token: ApiToken }) {
             : "Revoke"}
         </button>
       </div>
-      {revoke.isError
-        ? (
-          <p
-            role="status"
-            className="max-w-[32ch] text-right text-[11px] text-danger"
-          >
-            {describeRevokeError(revoke.error)}
-          </p>
-        )
-        : null}
+      <p
+        role="status"
+        className="max-w-[32ch] text-right text-[11px] text-danger"
+      >
+        {revoke.isError ? describeRevokeError(revoke.error) : ""}
+      </p>
     </div>
   );
 }
@@ -117,6 +113,15 @@ export function Tokens() {
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [created, setCreated] = useState<CreatedToken | null>(null);
+  const nameRef = useRef<HTMLInputElement>(null);
+  const [validationAttempt, setValidationAttempt] = useState(0);
+
+  // A rejected name is announced under the field; the focus follows so the
+  // problem is not left off-screen in a busy table view.
+  useEffect(() => {
+    if (validationAttempt === 0) return;
+    nameRef.current?.focus();
+  }, [validationAttempt]);
 
   const listed = useQuery({
     queryKey: ["tokens"],
@@ -135,6 +140,7 @@ export function Tokens() {
     onError: (error) => {
       if (error instanceof ApiError && error.status === 422) {
         setFieldError(error.errors.name ?? error.message);
+        setValidationAttempt((current) => current + 1);
         return;
       }
       setNotice(describeCreateError(error));
@@ -143,7 +149,9 @@ export function Tokens() {
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (create.isPending) return;
+    // The open key panel owns the flow: a second create would replace the only
+    // plaintext copy the server will ever produce.
+    if (create.isPending || created) return;
     const trimmed = name.trim();
     if (!trimmed) {
       setFieldError("A name is required.");
@@ -157,6 +165,10 @@ export function Tokens() {
 
   const tokens = listed.data ?? [];
   const muted = (revoked: boolean) => revoked ? "text-muted" : "";
+  const describedBy = [
+    created ? "token-name-hint" : null,
+    fieldError ? "token-name-error" : null,
+  ].filter((id): id is string => id !== null).join(" ") || undefined;
 
   const columns: Column<ApiToken>[] = [
     {
@@ -247,10 +259,12 @@ export function Tokens() {
           </label>
           <input
             id="token-name"
+            ref={nameRef}
             type="text"
             required
             maxLength={100}
             value={name}
+            disabled={created !== null}
             onChange={(event) => {
               setName(event.target.value);
               setFieldError(null);
@@ -258,11 +272,25 @@ export function Tokens() {
             }}
             placeholder="e.g. home-assistant"
             aria-invalid={fieldError ? true : undefined}
-            aria-describedby={fieldError ? "token-name-error" : undefined}
-            className={`${CONTROL} w-full px-2.5 placeholder:text-muted sm:w-64`}
+            aria-describedby={describedBy}
+            className={`${CONTROL} w-full px-2.5 placeholder:text-muted disabled:opacity-60 sm:w-64`}
           />
+          {created
+            ? (
+              <p id="token-name-hint" className="text-[11px] text-muted">
+                Finish or close the key above before creating another.
+              </p>
+            )
+            : null}
         </div>
-        <button type="submit" disabled={create.isPending} className={PRIMARY}>
+        <button
+          type="submit"
+          disabled={create.isPending || created !== null}
+          title={created
+            ? "Finish or close the key above before creating another."
+            : undefined}
+          className={PRIMARY}
+        >
           {create.isPending ? "Creating…" : "Create token"}
         </button>
       </form>

@@ -1,5 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ApiError, type BackupEntry, createBackup, getBackups } from "../api";
+import { useState } from "react";
+import {
+  ApiError,
+  type BackupEntry,
+  createBackup,
+  getBackupFile,
+  getBackups,
+} from "../api";
 import { type Column, DataTable } from "../components/DataTable";
 
 const BUTTON =
@@ -47,8 +54,77 @@ function describeCreateError(error: Error): string {
   return error.message || "Could not create the backup.";
 }
 
+function describeDownloadError(name: string, error: Error): string {
+  if (error instanceof ApiError) {
+    switch (error.status) {
+      case 404:
+        return `${name} is no longer on the server; the list was refreshed.`;
+      case 503:
+        return `Could not download ${name}. The database is unavailable right now.`;
+      case 400:
+        return `Could not download ${name}. The server rejected this snapshot name.`;
+    }
+  }
+  return `Could not download ${name}. ${
+    error.message || "The request failed."
+  }`;
+}
+
+/**
+ * Hand a fetched snapshot to the browser as a file.
+ *
+ * The object URL is revoked on the next task, not inline: Safari aborts a
+ * download whose blob URL is gone before the click handler returns.
+ */
+function saveBlob(blob: Blob, name: string): void {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = name;
+  anchor.style.display = "none";
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+interface DownloadButtonProps {
+  entry: BackupEntry;
+  onStart: () => void;
+  onFailure: (name: string, error: Error) => void;
+}
+
+/**
+ * A plain `<a download>` cannot report a failure, and a snapshot can be pruned
+ * between the list and the click. Fetching the file first turns a `404` into a
+ * message the user can act on instead of a silent broken download.
+ */
+function DownloadButton({ entry, onStart, onFailure }: DownloadButtonProps) {
+  const download = useMutation<Blob, Error, void>({
+    mutationFn: () => getBackupFile(entry.name),
+    onSuccess: (blob) => saveBlob(blob, entry.name),
+    onError: (error) => onFailure(entry.name, error),
+  });
+
+  return (
+    <button
+      type="button"
+      aria-label={`Download ${entry.name}`}
+      onClick={() => {
+        onStart();
+        download.mutate();
+      }}
+      disabled={download.isPending}
+      className={SECONDARY}
+    >
+      {download.isPending ? "Downloading…" : "Download"}
+    </button>
+  );
+}
+
 export function Backups() {
   const queryClient = useQueryClient();
+  const [downloadError, setDownloadError] = useState<string | null>(null);
 
   const listed = useQuery({
     queryKey: ["backups"],
@@ -57,15 +133,24 @@ export function Backups() {
 
   const create = useMutation<BackupEntry, Error, void>({
     mutationFn: () => createBackup(),
-    onSuccess: (entry) => {
-      // The server lists newest first, so the new row goes on top; a refetch
-      // would only repeat what the 201 already told us.
-      queryClient.setQueryData<BackupEntry[]>(
-        ["backups"],
-        (rows) => [entry, ...(rows ?? [])],
-      );
+    onSuccess: () => {
+      // A create also prunes the oldest snapshot at the retention limit, so the
+      // server's list is the only honest answer: prepending the 201 would keep
+      // a row whose file may already be gone.
+      void queryClient.invalidateQueries({ queryKey: ["backups"] });
     },
   });
+
+  function startDownload() {
+    setDownloadError(null);
+  }
+
+  function downloadFailed(name: string, error: Error) {
+    setDownloadError(describeDownloadError(name, error));
+    if (error instanceof ApiError && error.status === 404) {
+      void queryClient.invalidateQueries({ queryKey: ["backups"] });
+    }
+  }
 
   const backups = listed.data ?? [];
 
@@ -98,14 +183,11 @@ export function Backups() {
       header: "Download",
       className: "text-right",
       cell: (entry) => (
-        <a
-          href={`/api/backups/${encodeURIComponent(entry.name)}`}
-          download={entry.name}
-          aria-label={`Download ${entry.name}`}
-          className={SECONDARY}
-        >
-          Download
-        </a>
+        <DownloadButton
+          entry={entry}
+          onStart={startDownload}
+          onFailure={downloadFailed}
+        />
       ),
     },
   ];
@@ -134,6 +216,17 @@ export function Backups() {
             className="mt-3 rounded-panel border border-danger/40 bg-surface p-3 text-[12px] text-danger"
           >
             {describeCreateError(create.error)}
+          </p>
+        )
+        : null}
+
+      {downloadError
+        ? (
+          <p
+            role="alert"
+            className="mt-3 rounded-panel border border-danger/40 bg-surface p-3 text-[12px] text-danger"
+          >
+            {downloadError}
           </p>
         )
         : null}

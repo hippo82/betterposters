@@ -2,12 +2,23 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiError, type BackupEntry, createBackup, getBackups } from "../api";
+import {
+  ApiError,
+  type BackupEntry,
+  createBackup,
+  getBackupFile,
+  getBackups,
+} from "../api";
 import { Backups } from "./Backups";
 
 vi.mock("../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api")>();
-  return { ...actual, getBackups: vi.fn(), createBackup: vi.fn() };
+  return {
+    ...actual,
+    getBackups: vi.fn(),
+    createBackup: vi.fn(),
+    getBackupFile: vi.fn(),
+  };
 });
 
 const OLD: BackupEntry = {
@@ -44,39 +55,117 @@ beforeEach(() => {
 });
 
 describe("Backups", () => {
-  it("lists sizes in human units, dates and a download link per snapshot", async () => {
+  it("lists sizes in human units, dates and a download button per snapshot", async () => {
     renderBackups();
 
     const first = await screen.findByRole("row", { name: /20261201-000000/ });
     expect(within(first).getByText("2.5 MiB")).toBeVisible();
     expect(within(first).getByTitle(OLD.created_at)).toHaveTextContent(/2026/);
+    expect(
+      within(first).getByRole("button", { name: `Download ${OLD.name}` }),
+    ).toBeVisible();
+    expect(within(first).queryByRole("link")).not.toBeInTheDocument();
 
     const second = screen.getByRole("row", { name: /20261101-000000/ });
     expect(within(second).getByText("4.0 KiB")).toBeVisible();
-
-    const link = within(first).getByRole("link", {
-      name: "Download betterposters-20261201-000000.db",
-    });
-    expect(link).toHaveAttribute(
-      "href",
-      "/api/backups/betterposters-20261201-000000.db",
-    );
-    expect(link).toHaveAttribute("download");
   });
 
-  it("prepends a new snapshot without refetching the whole list", async () => {
+  it("refetches after a 201 so a pruned row cannot linger", async () => {
     vi.mocked(createBackup).mockResolvedValue(FRESH);
+    let calls = 0;
+    vi.mocked(getBackups).mockImplementation(async () => {
+      calls += 1;
+      // At the retention limit the create also deletes the oldest snapshot.
+      return calls === 1 ? [OLD, OLDER] : [FRESH, OLD];
+    });
     const user = userEvent.setup();
     renderBackups();
 
     await screen.findByRole("row", { name: /20261201-000000/ });
     await user.click(screen.getByRole("button", { name: "Create backup" }));
 
-    await waitFor(() => expect(createBackup).toHaveBeenCalledTimes(1));
+    await screen.findByRole("row", { name: new RegExp(FRESH.name) });
+    expect(getBackups).toHaveBeenCalledTimes(2);
     const rows = screen.getAllByRole("row");
     expect(within(rows[1]!).getByText(FRESH.name)).toBeVisible();
-    expect(within(rows[2]!).getByText(OLD.name)).toBeVisible();
-    expect(getBackups).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("row", { name: /20261201-000000/ })).toBeVisible();
+    expect(screen.queryByRole("row", { name: /20261101-000000/ }))
+      .not.toBeInTheDocument();
+  });
+
+  it("fetches the snapshot as a blob instead of following a bare link", async () => {
+    const blob = new Blob(["db"], { type: "application/octet-stream" });
+    vi.mocked(getBackupFile).mockResolvedValue(blob);
+    const createObjectURL = vi.fn(() => "blob:test");
+    const revokeObjectURL = vi.fn();
+    Object.defineProperty(URL, "createObjectURL", {
+      configurable: true,
+      value: createObjectURL,
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      configurable: true,
+      value: revokeObjectURL,
+    });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => {});
+    const user = userEvent.setup();
+    renderBackups();
+
+    const row = await screen.findByRole("row", { name: /20261201-000000/ });
+    await user.click(
+      within(row).getByRole("button", { name: `Download ${OLD.name}` }),
+    );
+
+    expect(getBackupFile).toHaveBeenCalledWith(OLD.name);
+    await waitFor(() => expect(createObjectURL).toHaveBeenCalledWith(blob));
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("drops a snapshot the server already pruned and says so", async () => {
+    let calls = 0;
+    vi.mocked(getBackups).mockImplementation(async () => {
+      calls += 1;
+      return calls === 1 ? [OLD, OLDER] : [OLD];
+    });
+    vi.mocked(getBackupFile).mockRejectedValue(
+      new ApiError(404, "backup not found"),
+    );
+    const user = userEvent.setup();
+    renderBackups();
+
+    const row = await screen.findByRole("row", { name: /20261101-000000/ });
+    await user.click(
+      within(row).getByRole("button", { name: `Download ${OLDER.name}` }),
+    );
+
+    expect(
+      await screen.findByText(/no longer on the server/i),
+    ).toBeVisible();
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("row", { name: /20261101-000000/ }),
+      ).not.toBeInTheDocument()
+    );
+    expect(getBackups).toHaveBeenCalledTimes(2);
+  });
+
+  it("names the snapshot when the download fails for another reason", async () => {
+    vi.mocked(getBackupFile).mockRejectedValue(
+      new ApiError(503, "database unavailable"),
+    );
+    const user = userEvent.setup();
+    renderBackups();
+
+    const row = await screen.findByRole("row", { name: /20261201-000000/ });
+    await user.click(
+      within(row).getByRole("button", { name: `Download ${OLD.name}` }),
+    );
+
+    const banner = await screen.findByRole("alert");
+    expect(banner).toHaveTextContent(`Could not download ${OLD.name}.`);
+    expect(banner).toHaveTextContent(/database is unavailable/i);
+    expect(screen.getByRole("row", { name: /20261201-000000/ })).toBeVisible();
   });
 
   it.each([
