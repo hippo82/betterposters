@@ -72,6 +72,14 @@ def test_backup_dir_is_created_on_demand(db_path):
     assert backup.backup_dir().is_dir() is True
 
 
+def test_the_backup_directory_is_private(db_path):
+    mode = backup.backup_dir().stat().st_mode
+
+    # The files carry the Jellyfin key; the directory that holds them must not
+    # be readable by another user either, whatever the process umask is.
+    assert stat.S_IMODE(mode) & 0o077 == 0
+
+
 def test_a_configured_directory_wins_and_is_created(tmp_path, monkeypatch):
     configured = tmp_path / "snapshots" / "nested"
     monkeypatch.setattr(config, "BACKUP_DIR", str(configured))
@@ -248,6 +256,7 @@ def test_path_for_accepts_a_name_it_wrote(db_path):
         pytest.param("betterposters-20260101-00000.db", id="short-timestamp"),
         pytest.param("betterposters-20260101-000000.db\n", id="newline"),
         pytest.param("betterposters-20260101-000000.db.bak", id="suffix"),
+        pytest.param("betterposters-20260101-000000.db.part", id="part"),
         pytest.param("BetterPosters-20260101-000000.db", id="case"),
         pytest.param("", id="empty"),
         pytest.param("..%2fbetterposters-20260101-000000.db", id="encoded"),
@@ -283,3 +292,112 @@ def test_a_name_with_an_impossible_date_is_not_a_snapshot(db_path):
     assert backup.list_backups() == []
     with pytest.raises(ValueError):
         backup.path_for("betterposters-99999999-999999.db")
+
+
+def test_a_part_file_is_neither_listed_nor_counted(db_path, monkeypatch):
+    """A copy a restart interrupted must not become a snapshot in anyone's eyes."""
+    make_db()
+    seed_clock(monkeypatch)
+    names = [backup.create() for _ in range(5)]
+    crashed = backup.backup_dir() / f"{names[-1]}{backup._PART_SUFFIX}"
+    crashed.write_bytes(b"half a database")
+
+    backup.create()  # the sixth must prune .db files and leave the .part alone
+
+    rows = backup.list_backups()
+    assert len(rows) == 5
+    assert all(".part" not in row["name"] for row in rows)
+    assert crashed.read_bytes() == b"half a database"
+
+
+def test_the_snapshot_is_published_only_after_the_copy(db_path, monkeypatch):
+    make_db()
+    seen = {}
+    real_copy = backup._copy
+
+    def observe(source, target):
+        seen["target"] = target
+        final = Path(str(target)[: -len(backup._PART_SUFFIX)])
+        seen["final_exists_during_copy"] = final.exists()
+        real_copy(source, target)
+
+    monkeypatch.setattr(backup, "_copy", observe)
+
+    name = backup.create()
+
+    assert seen["target"].name == f"{name}.part"
+    assert seen["final_exists_during_copy"] is False
+    assert backup.path_for(name).is_file() is True
+    assert list(backup.backup_dir().glob("*.part")) == []
+
+
+def test_a_copy_that_fails_publishes_nothing(db_path, monkeypatch):
+    make_db()
+
+    def broken(source, target):
+        Path(target).write_bytes(b"half")
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(backup, "_copy", broken)
+
+    with pytest.raises(backup.BackupError):
+        backup.create()
+
+    assert backup.list_backups() == []
+    assert list(backup.backup_dir().iterdir()) == []
+
+
+def test_a_collision_that_survives_the_next_second_is_reported(db_path, monkeypatch):
+    make_db()
+    directory = backup.backup_dir()
+    (directory / "betterposters-20260401-000000.db").write_bytes(b"occupied")
+    moment = datetime(2026, 4, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(backup, "_utcnow", lambda: moment)
+    monkeypatch.setattr(backup, "time", types.SimpleNamespace(sleep=lambda _s: None))
+
+    with pytest.raises(backup.CollisionError):
+        backup.create()
+
+    # The part reserved for each failed attempt was dropped again: nothing a
+    # later listing could mistake for a snapshot, and nothing to clean up.
+    assert sorted(path.name for path in directory.iterdir()) == [
+        "betterposters-20260401-000000.db"
+    ]
+
+
+def test_create_can_back_up_another_database(db_path, tmp_path):
+    make_db(rows=4)
+    other = tmp_path / "instance" / "other.db"
+    other.parent.mkdir()
+    conn = sqlite3.connect(other)
+    try:
+        conn.execute("CREATE TABLE posters (item_id TEXT PRIMARY KEY)")
+        conn.executemany("INSERT INTO posters VALUES (?)", [("a",), ("b",)])
+        conn.commit()
+    finally:
+        conn.close()
+
+    name = backup.create(db_path=str(other))
+
+    # The snapshot and the default directory both follow the database named by
+    # the caller, not config.DB_PATH.
+    assert backup.path_for(name, str(other)).parent == other.parent / "backups"
+    copy = sqlite3.connect(other.parent / "backups" / name)
+    try:
+        assert copy.execute("SELECT COUNT(*) FROM posters").fetchone()[0] == 2
+    finally:
+        copy.close()
+    assert backup.list_backups(str(other))[0]["name"] == name
+    assert (Path(db_path).parent / "backups").exists() is False
+
+
+def test_describe_of_a_vanished_snapshot_reports_no_size(db_path):
+    backup.backup_dir()
+
+    row = backup.describe("betterposters-20260101-000000.db")
+
+    assert row == {
+        "name": "betterposters-20260101-000000.db",
+        "size": 0,
+        "created_at": "2026-01-01T00:00:00+00:00",
+    }

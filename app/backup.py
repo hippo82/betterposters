@@ -6,6 +6,11 @@ page by page through an ordinary read transaction, so a run that is writing is
 not paused and the copy is a consistent point in time: every committed row,
 never an uncommitted one, and never a torn file.
 
+Publishing is atomic. The copy goes into ``<name>.part`` and only ``os.replace``
+turns it into ``<name>.db``, so a process killed mid-copy leaves a ``.part``
+that no reader sees - not in the list, not in a download, not in the retention
+count - instead of a valid-looking file with half a database in it.
+
 Files live in ``config.BACKUP_DIR``, or in ``backups/`` next to the database
 when the variable is empty. The name carries the UTC second the snapshot was
 taken - ``betterposters-YYYYMMDD-HHMMSS.db`` - and it is also the only thing a
@@ -14,12 +19,13 @@ client may send back, so :func:`path_for` validates it against a fixed pattern
 absolute path and a symlink that leaves the directory.
 
 Retention keeps the newest :data:`RETENTION` snapshots. Only files that match
-the name pattern are counted, so anything else an operator drops into the
-directory is left alone.
+the name pattern are counted, so a ``.part`` and anything else an operator drops
+into the directory are left alone.
 """
 
 import errno
 import logging
+import os
 import re
 import sqlite3
 import time
@@ -38,6 +44,9 @@ RETENTION = 5
 #: fixed-width, so the names also sort chronologically.
 _NAME = re.compile(r"^betterposters-(\d{8})-(\d{6})\.db$")
 _NAME_FORMAT = "%Y%m%d-%H%M%S"
+# The copy is written here and renamed to the final name when it is complete:
+# a ``.part`` never matches ``_NAME``, so nothing can list, download or count it.
+_PART_SUFFIX = ".part"
 # One second-resolution name, so a second create in the same second collides.
 _MAX_NAME_ATTEMPTS = 3
 # A batch small enough to let a concurrent writer commit between pages; the
@@ -54,98 +63,125 @@ class DiskFullError(BackupError):
     """The volume holding the snapshots is full (the routes answer 507)."""
 
 
-def backup_dir() -> Path:
-    """The snapshot directory, created when it is missing.
+class CollisionError(BackupError):
+    """A second create in the same second could not find a free name."""
+
+
+def backup_dir(db_path: str | None = None) -> Path:
+    """The snapshot directory, created ``0700`` when it is missing.
 
     ``config.BACKUP_DIR`` wins; an empty value means ``backups/`` next to the
-    database, which is inside the existing data volume in the container.
+    database, which is inside the existing data volume in the container. The
+    directory is narrowed to the owner because every snapshot in it carries the
+    Jellyfin key.
     """
     configured = config.BACKUP_DIR
     directory = (
-        Path(configured) if configured else Path(config.DB_PATH).parent / "backups"
+        Path(configured)
+        if configured
+        else Path(db_path or config.DB_PATH).parent / "backups"
     )
-    directory.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     return directory
 
 
-def create() -> str:
-    """Snapshot the database now and return the new file's name.
+def create(db_path: str | None = None) -> str:
+    """Snapshot ``db_path`` (default ``config.DB_PATH``) and return its name.
 
-    The file is reserved with ``O_EXCL`` before the copy starts, so a second
+    ``db_path`` is the file the GUI actually serves; the routes pass their
+    injected path so a console built on another database backs that one up,
+    with the default directory following it.
+
+    The copy is written into ``<name>.part`` and renamed into place only after
+    it returns, so the final name never refers to a partial file. A second
     create in the same second waits for the next one instead of overwriting a
-    snapshot an operator may already have downloaded. A failed copy removes the
-    reserved file: half a snapshot must never appear in the list.
+    snapshot an operator may already have downloaded; one that still finds the
+    name taken is a :class:`CollisionError` (the route answers 409).
     """
-    source = Path(config.DB_PATH)
+    source = Path(db_path or config.DB_PATH)
     if not source.is_file():
         raise FileNotFoundError(f"no database at {source}")
     try:
-        directory = backup_dir()
+        directory = backup_dir(db_path)
     except OSError as exc:
         raise _translate(exc) from exc
 
-    name = ""
-    target = directory
-    for attempt in range(1, _MAX_NAME_ATTEMPTS + 1):
-        moment = _utcnow()
-        name = _name_for(moment)
-        target = directory / name
-        try:
-            # 0600 up front: the database holds the Jellyfin key, and SQLite
-            # writes into the file it finds rather than creating a new one.
-            target.touch(mode=0o600, exist_ok=False)
-            break
-        except FileExistsError:
-            if attempt == _MAX_NAME_ATTEMPTS:
-                raise BackupError(f"a snapshot named {name} already exists") from None
-            time.sleep(1.0 - moment.microsecond / 1_000_000)
-        except OSError as exc:
-            raise _translate(exc) from exc
+    name, target, part = _reserve(directory)
 
-    written = False
+    published = False
     try:
-        _copy(source, target)
-        written = True
+        _copy(source, part)
+        os.replace(part, target)
+        published = True
     except (sqlite3.Error, OSError) as exc:
         raise _translate(exc) from exc
     finally:
-        if not written:
-            target.unlink(missing_ok=True)
+        if not published:
+            part.unlink(missing_ok=True)
 
     _prune(directory, name)
     return name
 
 
-def list_backups() -> list[dict[str, Any]]:
-    """Every snapshot, newest first, as ``{name, size, created_at}``."""
-    directory = backup_dir()
-    rows: list[dict[str, Any]] = []
-    for name in _names(directory):
+def _reserve(directory: Path) -> tuple[str, Path, Path]:
+    """Reserve ``<name>.part`` and return ``(name, final, part)``.
+
+    The part file is the only thing reserved: the final name appears when
+    ``os.replace`` publishes a completed copy. A name already taken by an
+    earlier snapshot makes the create wait for the next second - a double-click
+    must not overwrite the file it just produced - and only a collision that
+    survives that wait is reported.
+    """
+    for attempt in range(1, _MAX_NAME_ATTEMPTS + 1):
+        moment = _utcnow()
+        name = _name_for(moment)
+        target = directory / name
+        part = directory / f"{name}{_PART_SUFFIX}"
         try:
-            rows.append(describe(name))
-        except FileNotFoundError:
-            # Another request pruned it between the directory scan and the
-            # stat. The next listing is the truth; a listing is not a lock.
-            continue
-    return rows
+            part.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise _translate(exc) from exc
+        else:
+            if not target.exists():
+                return name, target, part
+            # Our reservation is not needed: this second is already published.
+            part.unlink(missing_ok=True)
+        if attempt == _MAX_NAME_ATTEMPTS:
+            raise CollisionError(f"a snapshot named {name} already exists")
+        time.sleep(1.0 - moment.microsecond / 1_000_000)
+    raise CollisionError("could not reserve a backup file name")  # pragma: no cover
 
 
-def describe(name: str) -> dict[str, Any]:
+def list_backups(db_path: str | None = None) -> list[dict[str, Any]]:
+    """Every snapshot, newest first, as ``{name, size, created_at}``.
+
+    ``.part`` files are not in this list: ``_NAME`` does not match them, so a
+    copy that a restart interrupted stays invisible until an operator removes it.
+    """
+    directory = backup_dir(db_path)
+    return [describe(name, db_path) for name in _names(directory)]
+
+
+def describe(name: str, db_path: str | None = None) -> dict[str, Any]:
     """The ``{name, size, created_at}`` row for one snapshot.
 
     ``created_at`` comes from the name rather than the file's timestamp: it is
     the moment the snapshot was taken, to the second, and it cannot be changed
-    by a copy or a restore that touches the mtime.
+    by a copy or a restore that touches the mtime. A stat that fails because a
+    concurrent prune removed the file reports size 0: the caller is answering
+    for a snapshot it already wrote, which must not turn into an error.
     """
-    path = path_for(name)
-    return {
-        "name": name,
-        "size": path.stat().st_size,
-        "created_at": _moment(name).isoformat(),
-    }
+    created_at = _moment(name).isoformat()
+    try:
+        size = (backup_dir(db_path) / name).stat().st_size
+    except OSError:
+        size = 0
+    return {"name": name, "size": size, "created_at": created_at}
 
 
-def path_for(name: str) -> Path:
+def path_for(name: str, db_path: str | None = None) -> Path:
     """The resolved path of one snapshot; ``ValueError`` for anything else.
 
     The pattern is the first guard - it admits no separator, no dot segment and
@@ -156,7 +192,7 @@ def path_for(name: str) -> Path:
     if not isinstance(name, str):
         raise ValueError(f"backup name must be text, not {type(name).__name__}")
     _moment(name)
-    directory = backup_dir()
+    directory = backup_dir(db_path)
     try:
         root = directory.resolve()
         resolved = (directory / name).resolve()

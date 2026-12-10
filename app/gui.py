@@ -18,7 +18,7 @@ Routes (all guarded by the ``Host`` allowlist, except ``/health``):
   DELETE /api/tokens/{id}  revoke one token, 204 (custom header required)
   GET /api/info      public URLs, versions and masked curl examples
   POST /api/backup   snapshot the database now, keep the newest five (custom header)
-  GET /api/backups   the snapshot list, newest first
+  GET /api/backups   the snapshot list (a bare array), newest first
   GET /api/backups/{name}  download one snapshot, as an attachment
   POST /api/run      start one run in a daemon thread (custom header required)
   POST /api/items/{id}/refresh  force-refresh one item (custom header required)
@@ -1133,7 +1133,7 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             return
         self._discard_body()
         try:
-            name = backup.create()
+            name = backup.create(self.deps.db_path)
         except FileNotFoundError:
             self._send(503, {"error": "database unavailable"})
             return
@@ -1141,32 +1141,30 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             logger.error("Could not create a database snapshot: the disk is full")
             self._send(507, {"error": "not enough disk space for a backup"})
             return
+        except backup.CollisionError as exc:
+            logger.info("No snapshot created: %s", exc)
+            self._send(409, {"error": "a backup from this second already exists"})
+            return
         except backup.BackupError:
             logger.exception("Could not create a database snapshot")
             self._send(500, {"error": "could not write the backup"})
             return
-        try:
-            entry = backup.describe(name)
-        except (OSError, ValueError):
-            logger.exception("The snapshot %s vanished after it was created", name)
-            self._send(500, {"error": "could not write the backup"})
-            return
-        self._send(201, entry)
+        self._send(201, backup.describe(name, self.deps.db_path))
 
     def _handle_backups_list(self) -> None:
         try:
-            rows = backup.list_backups()
+            rows = backup.list_backups(self.deps.db_path)
         except OSError:
             logger.warning("The backup directory is unavailable", exc_info=True)
             self._send(503, {"error": "backup directory unavailable"})
             return
-        self._send(200, {"backups": rows})
+        self._send(200, rows)
 
     def _handle_backup_download(self, path: str) -> None:
         """Serve one snapshot as a download; a bad or escaping name is a 400."""
         name = _backup_name(path) or ""
         try:
-            target = backup.path_for(name)
+            target = backup.path_for(name, self.deps.db_path)
         except ValueError:
             self._send(400, {"error": "invalid backup name"})
             return
@@ -1191,6 +1189,7 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             self._send(503, {"error": "backup unavailable"})
             return
         with handle:
+            logger.info("Sending snapshot %s", name)
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(size))

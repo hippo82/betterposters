@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import http.client
 import http.server
+import logging
 import re
 import socket
 import sqlite3
@@ -2585,7 +2586,7 @@ def test_backup_create_list_and_download(client, gui_server, db_path, tmp_path):
 
     listing = client.get(f"{gui_server.url}/api/backups", timeout=5)
     assert listing.status_code == 200
-    assert listing.json() == {"backups": [entry]}
+    assert listing.json() == [entry]
 
     download = client.get(f"{gui_server.url}/api/backups/{entry['name']}", timeout=5)
     assert download.status_code == 200
@@ -2656,7 +2657,7 @@ def test_backup_list_creates_the_missing_directory(client, gui_server, db_path):
     response = client.get(f"{gui_server.url}/api/backups", timeout=5)
 
     assert response.status_code == 200
-    assert response.json() == {"backups": []}
+    assert response.json() == []
     assert directory.is_dir()
 
 
@@ -2717,7 +2718,7 @@ def test_backup_download_refuses_a_symlink_out_of_the_directory(
 def test_backup_list_reports_an_unusable_directory_as_503(
     client, gui_server, monkeypatch
 ):
-    def unreadable():
+    def unreadable(db_path=None):
         raise PermissionError(13, "Permission denied")
 
     monkeypatch.setattr(backup, "list_backups", unreadable)
@@ -2726,3 +2727,98 @@ def test_backup_list_reports_an_unusable_directory_as_503(
 
     assert response.status_code == 503
     assert response.json() == {"error": "backup directory unavailable"}
+
+
+def test_backup_collision_that_survives_the_wait_is_409(
+    client, gui_server, db_path, monkeypatch
+):
+    seed(db_path, "Alien")
+    directory = backup.backup_dir()
+    (directory / "betterposters-20260101-000000.db").write_bytes(b"occupied")
+    moment = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(backup, "_utcnow", lambda: moment)
+    monkeypatch.setattr(backup, "time", types.SimpleNamespace(sleep=lambda _s: None))
+
+    response = client.post(f"{gui_server.url}/api/backup", headers=HDR, timeout=5)
+
+    assert response.status_code == 409
+    assert response.json() == {"error": "a backup from this second already exists"}
+    assert [path.name for path in directory.iterdir()] == [
+        "betterposters-20260101-000000.db"
+    ]
+
+
+def test_backup_routes_follow_the_injected_database_path(
+    client, gui_server, db_path, tmp_path
+):
+    seed(db_path, "Config database")
+    other = tmp_path / "elsewhere" / "other.db"
+    other.parent.mkdir()
+    conn = sqlite3.connect(other)
+    try:
+        conn.execute("CREATE TABLE posters (item_id TEXT PRIMARY KEY, name TEXT)")
+        conn.executemany(
+            "INSERT INTO posters (item_id, name) VALUES (?, ?)",
+            [("a", "A"), ("b", "B"), ("c", "C")],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    gui_server.deps.db_path = str(other)
+
+    created = client.post(f"{gui_server.url}/api/backup", headers=HDR, timeout=5)
+
+    assert created.status_code == 201
+    entry = created.json()
+    assert backup.path_for(entry["name"], str(other)).parent == (
+        other.parent / "backups"
+    )
+    listed = client.get(f"{gui_server.url}/api/backups", timeout=5).json()
+    assert [row["name"] for row in listed] == [entry["name"]]
+
+    download = client.get(f"{gui_server.url}/api/backups/{entry['name']}", timeout=5)
+    copy_path = tmp_path / "other-copy.db"
+    copy_path.write_bytes(download.content)
+    copy = sqlite3.connect(copy_path)
+    try:
+        assert copy.execute("SELECT COUNT(*) FROM posters").fetchone()[0] == 3
+    finally:
+        copy.close()
+
+
+def test_a_snapshot_that_vanishes_before_the_response_is_still_201(
+    client, gui_server, db_path, monkeypatch
+):
+    seed(db_path, "Alien")
+    real_create = backup.create
+
+    def create_then_lose(db_path=None):
+        name = real_create(db_path)
+        backup.path_for(name, db_path).unlink()
+        return name
+
+    monkeypatch.setattr(backup, "create", create_then_lose)
+
+    response = client.post(f"{gui_server.url}/api/backup", headers=HDR, timeout=5)
+
+    assert response.status_code == 201
+    body = response.json()
+    assert set(body) == {"name", "size", "created_at"}
+    assert body["size"] == 0
+    assert body["created_at"].endswith("+00:00")
+
+
+def test_downloading_a_snapshot_logs_its_name(client, gui_server, db_path, caplog):
+    seed(db_path, "Alien")
+    created = client.post(f"{gui_server.url}/api/backup", headers=HDR, timeout=5)
+    name = created.json()["name"]
+
+    with caplog.at_level(logging.INFO, logger="app.gui"):
+        response = client.get(f"{gui_server.url}/api/backups/{name}", timeout=5)
+
+    assert response.status_code == 200
+    assert any(
+        record.levelno == logging.INFO and name in record.getMessage()
+        for record in caplog.records
+    )
+    assert SECRET_KEY not in caplog.text
