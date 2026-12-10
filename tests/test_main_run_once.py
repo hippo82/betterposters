@@ -571,21 +571,26 @@ def test_update_item_returns_the_same_outcomes_as_run_once(
 
 
 @pytest.mark.parametrize(
-    ("force", "status", "posters", "expected_etag"),
+    ("force", "status", "posters", "expected_etag", "options_hash", "expected_hash"),
     [
-        (True, "changed", None, '"e2"'),
-        (False, "unchanged", fixed("changed", b"restored", '"e2"'), '"e1"'),
-        (False, "changed", None, '"e2"'),
+        (True, "changed", None, '"e2"', "x" * 16, "x" * 16),
+        (False, "unchanged", fixed("changed", b"restored", '"e2"'), '"e1"', None, None),
+        (False, "changed", None, '"e2"', "y" * 16, "y" * 16),
     ],
     ids=["force", "restore", "changed"],
 )
 def test_success_clears_a_previous_error(
-    run_env, db_path, force, status, posters, expected_etag
+    run_env, db_path, force, status, posters, expected_etag, options_hash, expected_hash
 ):
     """Every successful update path must clear the GUI's error state.
 
     save_poster only clears last_error/error_at when name/type are supplied,
     so all three success call sites pass them.
+
+    Each path also stores the hash of the options it fetched with. A forced
+    retry carries a different one here, because that is what a retry after an
+    option change looks like; the restore path passes none, so the row keeps the
+    hash it already had.
     """
     seed(db_path, "m1", "tt1", "old", '"e1"')
     conn = db.init_db()
@@ -608,6 +613,7 @@ def test_success_clears_a_previous_error(
             '"e2"',
             "t9",
             force=force,
+            options_hash=options_hash,
         )
     finally:
         conn.close()
@@ -619,6 +625,12 @@ def test_success_clears_a_previous_error(
     assert fetch_all(
         db_path, "SELECT last_error, error_at, image_tag, source_etag FROM posters"
     ) == [(None, None, "t9", expected_etag)]
+    stored_hash = fetch_all(db_path, "SELECT options_hash FROM posters")
+    if expected_hash is None:
+        # ``None`` means "leave the stored hash alone", not "erase it"
+        assert stored_hash == [(current_hash(),)]
+    else:
+        assert stored_hash == [(expected_hash,)]
 
 
 # --- poster options: the stored hash decides whether to refresh ------------
@@ -848,3 +860,48 @@ def test_a_configured_install_says_nothing(monkeypatch, caplog):
         assert main._check_configuration(configured) is True
 
     assert caplog.records == []
+
+
+# --- the editable interval ---------------------------------------------------
+
+
+def test_a_hand_edited_zero_interval_cannot_spin_the_loop(run_env, db_path):
+    """``save()`` refuses 0, so a 0 in the row means someone bypassed it.
+
+    The sleep has to stay finite, and the published ``next_run_at`` has to be
+    the time the loop will really wake up - the two read the same clamped value.
+    """
+    run_env(items=[], fresh_tags={}, run_interval_minutes=60)
+    conn = db.init_db()
+    conn.execute("UPDATE settings SET run_interval_minutes = 0 WHERE id = 1")
+    conn.commit()
+    conn.close()
+
+    assert main.run_once(False) == 0
+
+    assert main._interval_minutes() == 1
+    next_run = datetime.fromisoformat(main.last_result["next_run_at"])
+    remaining = (next_run - datetime.now(timezone.utc)).total_seconds()
+    assert 0 < remaining <= 60
+
+
+def test_a_forced_retry_fetches_and_records_the_same_options(run_env, db_path):
+    """The retry must not read ``current()`` twice: one read feeds both calls.
+
+    Otherwise a save landing between the fetch and the row write would pair this
+    poster with the hash of an image it never requested.
+    """
+    seed(db_path, "m1", "tt1", "t1", '"e1"')
+    env = run_env(
+        items=[item("m1", imdb="tt1")],
+        fresh_tags={"m1": "t1"},
+        posters=fixed("changed", b"jpg", '"e2"'),
+    )
+
+    assert main.retry_item("m1") == {"status": "updated"}
+
+    assert env.calls["upload"] == [("m1", b"jpg")]
+    assert env.opts and env.opts[0] is not None, "the retry fetched without options"
+    assert fetch_all(db_path, "SELECT options_hash FROM posters") == [
+        (posters.options_hash(env.opts[0]),)
+    ]

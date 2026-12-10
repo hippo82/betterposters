@@ -142,9 +142,20 @@ def result_snapshot():
         return dict(last_result)
 
 
-def _publish_result(updated, skipped, failed, started, by_type=None, cfg=None):
+def _interval_minutes() -> int:
+    """The sleep before the next run, in minutes: never zero.
+
+    ``run_interval_minutes`` has a floor of ``1`` in the settings validation, so
+    this is the second line of defence: a hand-edited row that bypassed the
+    validation would otherwise turn the loop into a busy spin. ``next_run_at``
+    and the loop's sleep both come from here, so the status page cannot announce
+    a wake-up the loop does not actually perform.
+    """
+    return max(1, settings.current().run_interval_minutes)
+
+
+def _publish_result(updated, skipped, failed, started, by_type=None):
     now = datetime.now(timezone.utc)
-    interval = (settings.current() if cfg is None else cfg).run_interval_minutes
     snapshot = {
         "updated": updated,
         "skipped": skipped,
@@ -157,10 +168,12 @@ def _publish_result(updated, skipped, failed, started, by_type=None, cfg=None):
         "errors_series": (by_type or {}).get("Series", {}).get("errors", 0),
         "last_run": now.isoformat(),
         # A next run exists only in continuous mode, which is a deployment
-        # decision (`RUN_INTERVAL_MINUTES` in the environment); its distance is
-        # the editable interval, so a change shows up here from the next cycle.
+        # decision (`RUN_INTERVAL_MINUTES` in the environment). Its distance is
+        # read live, exactly like the loop's own sleep: a save that landed during
+        # this run moves both, and the published time stays the time the loop
+        # will really wait.
         "next_run_at": (
-            (now + timedelta(minutes=interval)).isoformat()
+            (now + timedelta(minutes=_interval_minutes())).isoformat()
             if config.RUN_INTERVAL_MINUTES > 0
             else None
         ),
@@ -396,10 +409,12 @@ def retry_item(
 
                 btttr.clear_cache()
                 # A single operation has nothing to freeze, so it reads the live
-                # snapshot: the fetch resolves the same options internally and
-                # the row records the hash of exactly that set.
+                # snapshot - once, and then hands that one option set to both
+                # calls: the fetch requests exactly the image whose hash the row
+                # stores. Reading ``current()`` twice could pair a poster with
+                # the hash of a save that landed in between.
                 source_opts = settings.current().poster_options()
-                status, data, new_etag = btttr.fetch_poster(imdb_id, None)
+                status, data, new_etag = btttr.fetch_poster(imdb_id, None, source_opts)
                 outcome = update_item(
                     conn,
                     item,
@@ -459,7 +474,7 @@ def run_once(force, reason="scheduled"):
         # that are merely unreachable behind an unconfigured install.
         conn.close()
         print(f"Skipping run ({reason}): {UNCONFIGURED}.")
-        _publish_result(0, 0, 1, started, cfg=cfg)
+        _publish_result(0, 0, 1, started)
         _publish_progress(
             running=False,
             phase=None,
@@ -477,7 +492,7 @@ def run_once(force, reason="scheduled"):
     if items is None:
         print("Jellyfin library unreachable — skipping run (no pruning).")
         conn.close()
-        _publish_result(0, 0, 1, started, cfg=cfg)
+        _publish_result(0, 0, 1, started)
         _publish_progress(
             running=False,
             phase=None,
@@ -493,7 +508,7 @@ def run_once(force, reason="scheduled"):
     if fresh_tags is None:
         print("Jellyfin tag fetch failed — skipping run (no pruning).")
         conn.close()
-        _publish_result(0, 0, 1, started, cfg=cfg)
+        _publish_result(0, 0, 1, started)
         _publish_progress(
             running=False,
             phase=None,
@@ -614,7 +629,7 @@ def run_once(force, reason="scheduled"):
         conn.close()
         print(f"Summary: updated {updated}, skipped {skipped}, errors {failed}.")
         print(f"Update finished ({reason}).")
-        _publish_result(updated, skipped, failed, started, by_type, cfg=cfg)
+        _publish_result(updated, skipped, failed, started, by_type)
         _publish_progress(
             running=False, phase=None, total=len(results), processed=len(results)
         )
@@ -760,7 +775,9 @@ def main():
 
         # Read per cycle, not once: a saved interval applies from the next
         # sleep. One-shot mode above is a deployment fact and stays env-only.
-        interval = settings.current().run_interval_minutes
+        # ``_interval_minutes`` is the same reading ``next_run_at`` was published
+        # from, so the status page and the loop always agree.
+        interval = _interval_minutes()
         deadline = time.monotonic() + interval * 60
         print(f"Next run in {interval} min...")
         while not shutdown_event.is_set() and time.monotonic() < deadline:

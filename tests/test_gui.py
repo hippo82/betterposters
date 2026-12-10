@@ -935,7 +935,7 @@ def test_retry_crash_without_message_names_the_exception(
     seed_retry_row(db_path)
     run_env(items=[jellyfin_item()], fresh_tags={"m1": "t1"})
 
-    def no_message(imdb_id, etag):
+    def no_message(imdb_id, etag, opts=None):
         raise KeyError
 
     monkeypatch.setattr(btttr, "fetch_poster", no_message)
