@@ -879,6 +879,27 @@ def test_retry_real_item_non_json_is_502(
     ]
 
 
+def test_retry_crash_without_message_names_the_exception(
+    client, gui_server, run_env, db_path, monkeypatch
+):
+    """A message-less crash after the listing must not return an empty error."""
+    seed_retry_row(db_path)
+    run_env(items=[jellyfin_item()], fresh_tags={"m1": "t1"})
+
+    def no_message(imdb_id, etag):
+        raise KeyError
+
+    monkeypatch.setattr(btttr, "fetch_poster", no_message)
+    gui_server.deps.retry_async = False
+
+    response = client.post(
+        f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 502
+    assert response.json() == {"error": "KeyError"}
+
+
 def test_retry_unreadable_response_without_text_records_the_type(
     client, gui_server, run_env, db_path, monkeypatch
 ):

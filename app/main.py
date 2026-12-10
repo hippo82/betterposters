@@ -374,7 +374,12 @@ def retry_item(
                 conn.close()
         except Exception as exc:  # a malformed upstream response must not escape
             logger.exception("Retry failed for %s", item_id)
-            return {"status": "error", "error": str(exc)[:200]}
+            # str(exc) is empty for TimeoutError/KeyError and friends, which
+            # produced "GUI retry for m1 failed: " with nothing after it.
+            detail = str(exc).strip() or type(exc).__name__
+            if len(detail) > 200:
+                detail = detail[:199] + "…"
+            return {"status": "error", "error": detail}
     finally:
         _publish_progress(running=False, phase=None)
         if not held:

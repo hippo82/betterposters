@@ -41,6 +41,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import config, db, logbuf
+from .net import is_loopback
 
 logger = logging.getLogger(__name__)
 
@@ -345,7 +346,9 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         )
 
     def _is_loopback(self) -> bool:
-        return self.client_address[0] in ("127.0.0.1", "::1")
+        # Thin wrapper so a test can override the predicate per handler; the
+        # rule itself lives in app/net.py, shared with the API.
+        return is_loopback(self.client_address[0])
 
     def _handle_health(self) -> None:
         """Docker healthcheck: same shape as the API's ``/health``.

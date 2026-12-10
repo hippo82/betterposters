@@ -9,6 +9,9 @@ HTTP 200 wins.
 
 Exits 0 when one port answers, 1 when none does. A refused connection is fast,
 so the 2 s per-port timeout stays inside the Docker ``--timeout=5s`` budget.
+
+The probe lives in ``main()`` behind an ``__main__`` guard: importing this
+module (tooling, tests) must not exit the interpreter.
 """
 
 import sys
@@ -17,14 +20,20 @@ import urllib.request
 PORTS = (8080, 8081)
 TIMEOUT = 2
 
-for port in PORTS:
-    try:
-        with urllib.request.urlopen(
-            f"http://127.0.0.1:{port}/health", timeout=TIMEOUT
-        ) as response:
-            if response.status == 200:
-                sys.exit(0)
-    except Exception:
-        continue
 
-sys.exit(1)
+def main() -> int:
+    """Return 0 when one of ``PORTS`` answers 200 on ``/health``, else 1."""
+    for port in PORTS:
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/health", timeout=TIMEOUT
+            ) as response:
+                if response.status == 200:
+                    return 0
+        except Exception:
+            continue
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

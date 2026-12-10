@@ -78,7 +78,8 @@ Requires Python 3.13+ and `uv` (or `pip install requests python-dotenv`).
 
 In continuous mode (`RUN_INTERVAL_MINUTES > 0`) the container exposes a small
 HTTP API on port `API_PORT`. The API is **enabled only when `API_PORT` is set**
-(leave it empty to disable; note that the Docker healthcheck requires it).
+(leave it empty to disable; the GUI's `/health` keeps the container healthy
+without it).
 
 | Endpoint       | Auth                 | Purpose                                        |
 | -------------- | -------------------- | ---------------------------------------------- |
@@ -175,9 +176,10 @@ Compose **always** runs the GUI: `docker-compose.yml` sets
 `127.0.0.1:${GUI_PORT:-8081}:8081`, so `GUI_PORT` there only chooses the host
 port. Setting it to an empty value does **not** disable the GUI under compose —
 to turn it off, delete the `GUI_PORT`/`GUI_BIND` environment lines and the
-`127.0.0.1:…:8081` port mapping from the compose file (or run the container
-without them). Run directly (`python main.py`), an empty `GUI_PORT` does disable
-it.
+`127.0.0.1:…:8081` port mapping from the compose file, and remove
+`GUI_PORT`/`GUI_BIND` from `.env` as well (compose loads `env_file: .env`, so a
+value left there re-enables the GUI once the environment lines are gone). Run
+directly (`python main.py`), an empty `GUI_PORT` does disable it.
 
 Open <http://127.0.0.1:8081>. **The GUI has no authentication**, so the compose
 files publish it on host loopback only — `127.0.0.1:8081:8081`, not

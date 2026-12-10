@@ -33,6 +33,7 @@ from datetime import datetime
 from urllib.parse import parse_qs
 
 from . import config, db
+from .net import is_loopback
 
 
 class ApiDeps:
@@ -183,7 +184,9 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
         return self.headers.get("X-Client") or "unknown"
 
     def _is_loopback(self):
-        return self.client_address[0] in ("127.0.0.1", "::1")
+        # Thin wrapper so a test can override the predicate per handler; the
+        # rule itself lives in app/net.py, shared with the GUI.
+        return is_loopback(self.client_address[0])
 
     def _token_ok(self):
         token = self.headers.get("X-API-Token") or ""
