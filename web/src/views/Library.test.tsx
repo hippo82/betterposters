@@ -164,6 +164,8 @@ describe("Library", () => {
     renderLibrary();
 
     await screen.findByRole("row", { name: /Alien/ });
+    expect(screen.getByRole("option", { name: "OK (no error)" }))
+      .toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Next" }));
     await waitFor(() => expect(lastQuery()).toMatchObject({ offset: 50 }));
 
@@ -218,6 +220,53 @@ describe("Library", () => {
       .toBeDisabled();
   });
 
+  it("polls every 2 s after a 202 and stops once the row settles", async () => {
+    vi.useFakeTimers();
+    renderLibrary();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const row = screen.getByRole("row", { name: /The Simpsons/ });
+    await act(async () => {
+      fireEvent.click(
+        within(row).getByRole("button", { name: /retry the simpsons/i }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(retryItem).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: /retrying.*simpsons/i }))
+      .toBeDisabled();
+    const accepted = vi.mocked(getItems).mock.calls.length;
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(vi.mocked(getItems).mock.calls.length).toBeGreaterThan(accepted);
+
+    vi.mocked(getItems).mockResolvedValue(
+      page({
+        items: ITEMS.map((item) =>
+          item.item_id === "def456"
+            ? { ...item, last_error: null, image_tag: "tag-b" }
+            : item
+        ),
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(screen.getByRole("button", { name: /retry the simpsons/i }))
+      .toBeEnabled();
+
+    const settled = vi.mocked(getItems).mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6_000);
+    });
+    expect(vi.mocked(getItems).mock.calls.length).toBe(settled);
+  });
+
   it("keeps the row and explains a 409 inline", async () => {
     vi.mocked(retryItem).mockRejectedValue(
       new ApiError(409, "run in progress"),
@@ -230,10 +279,70 @@ describe("Library", () => {
       screen.getByRole("button", { name: /retry the simpsons/i }),
     );
 
-    expect(await screen.findByText(/a run is in progress/i)).toBeVisible();
+    expect(
+      await screen.findByText(/a run or a retry is in progress/i),
+    ).toBeVisible();
     expect(screen.getByRole("row", { name: /The Simpsons/ })).toBeVisible();
     expect(screen.getByRole("button", { name: /retry the simpsons/i }))
       .toBeEnabled();
+  });
+
+  it("names a 404 as an item that no longer exists", async () => {
+    vi.mocked(retryItem).mockRejectedValue(new ApiError(404, "item not found"));
+    const user = userEvent.setup();
+    renderLibrary();
+
+    await screen.findByRole("row", { name: /Alien/ });
+    await user.click(screen.getByRole("button", { name: /retry alien/i }));
+
+    expect(await screen.findByText(/no longer exists/i)).toBeVisible();
+  });
+
+  it("names a 503 as an unavailable database", async () => {
+    vi.mocked(retryItem).mockRejectedValue(
+      new ApiError(503, "database unavailable"),
+    );
+    const user = userEvent.setup();
+    renderLibrary();
+
+    await screen.findByRole("row", { name: /Alien/ });
+    await user.click(screen.getByRole("button", { name: /retry alien/i }));
+
+    expect(await screen.findByText(/database is unavailable/i)).toBeVisible();
+  });
+
+  it("shows a banner when the item list cannot be read", async () => {
+    vi.mocked(getItems).mockRejectedValue(new Error("database unavailable"));
+    renderLibrary();
+
+    const banner = await screen.findByRole("alert");
+    expect(banner).toHaveTextContent(
+      "Could not load the library. database unavailable",
+    );
+  });
+
+  it("falls back to the last page when the filtered set shrinks", async () => {
+    let calls = 0;
+    vi.mocked(getItems).mockImplementation(async (query = {}) => {
+      calls += 1;
+      const offset = query.offset ?? 0;
+      if (calls === 1) return page({ total: 120, offset });
+      return offset >= 50
+        ? page({ items: [], total: 40, offset })
+        : page({ total: 40, offset });
+    });
+    const user = userEvent.setup();
+    renderLibrary();
+
+    await screen.findByRole("row", { name: /Alien/ });
+    expect(screen.getByText(/Page 1 of 3/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Next" }));
+
+    expect(await screen.findByText(/Page 1 of 1/)).toBeVisible();
+    expect(vi.mocked(getItems).mock.calls.at(-1)?.[0]).toMatchObject({
+      offset: 0,
+    });
+    expect(screen.getByRole("row", { name: /Alien/ })).toBeVisible();
   });
 
   it("disables only the row whose retry is in flight", async () => {

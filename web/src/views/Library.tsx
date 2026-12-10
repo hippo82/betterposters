@@ -4,7 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   ApiError,
   getItems,
@@ -18,7 +18,8 @@ import { type ItemState, StatusPill } from "../components/StatusPill";
 
 const PAGE_SIZE = 50;
 const SEARCH_DEBOUNCE_MS = 300;
-const RETRY_SETTLE_MS = 1_500;
+const RETRY_POLL_MS = 2_000;
+const RETRY_MAX_MS = 30_000;
 const RETRY_TIMEOUT_MS = 10_000;
 const MISSING = "—";
 
@@ -33,7 +34,7 @@ const SECONDARY =
 
 const STATE_LABELS: Record<StateFilter, string> = {
   all: "Any state",
-  ok: "OK",
+  ok: "OK (no error)",
   error: "Error",
 };
 
@@ -107,7 +108,7 @@ function describeRetryError(error: Error): string {
   }
   if (error instanceof ApiError) {
     if (error.status === 409) {
-      return "A run is in progress. Retry when it finishes.";
+      return "A run or a retry is in progress — try again in a moment.";
     }
     if (error.status === 404) return "This item no longer exists.";
     if (error.status === 503) return "The database is unavailable right now.";
@@ -115,42 +116,40 @@ function describeRetryError(error: Error): string {
   return error.message || "The retry could not be started.";
 }
 
+interface RetryWatch {
+  lastError: string | null;
+  imageTag: string | null;
+  startedAt: number;
+}
+
 interface RetryButtonProps {
   itemId: string;
   label: string;
+  /** True while the parent is polling this row towards its new state. */
+  retrying: boolean;
   onAccepted: () => void;
 }
 
 /**
  * The per-row action. It owns its request, so one row's retry never disables
- * another's; after a `202` the outcome only shows up in the row itself, so it
- * stays in a "Retrying…" window while the parent refetches.
+ * another's. The "Retrying…" state is the parent's: a `202` only means the
+ * work was queued, so the row stays busy until the table actually changes.
  */
-function RetryButton({ itemId, label, onAccepted }: RetryButtonProps) {
-  const [retrying, setRetrying] = useState(false);
+function RetryButton({
+  itemId,
+  label,
+  retrying,
+  onAccepted,
+}: RetryButtonProps) {
   const [notice, setNotice] = useState<string | null>(null);
-  const timer = useRef<number | null>(null);
-
-  useEffect(() => () => {
-    if (timer.current !== null) window.clearTimeout(timer.current);
-  }, []);
 
   const mutation = useMutation<RunResponse, Error, void>({
     mutationFn: () => retryItem(itemId, AbortSignal.timeout(RETRY_TIMEOUT_MS)),
     onSuccess: () => {
       setNotice(null);
-      setRetrying(true);
-      if (timer.current !== null) window.clearTimeout(timer.current);
-      timer.current = window.setTimeout(() => {
-        setRetrying(false);
-        timer.current = null;
-      }, RETRY_SETTLE_MS);
       onAccepted();
     },
-    onError: (error) => {
-      setRetrying(false);
-      setNotice(describeRetryError(error));
-    },
+    onError: (error) => setNotice(describeRetryError(error)),
   });
 
   const busy = mutation.isPending || retrying;
@@ -159,7 +158,10 @@ function RetryButton({ itemId, label, onAccepted }: RetryButtonProps) {
     <div className="flex flex-col items-end gap-1">
       <button
         type="button"
-        onClick={() => mutation.mutate()}
+        onClick={() => {
+          setNotice(null);
+          mutation.mutate();
+        }}
         disabled={busy}
         className={SECONDARY}
       >
@@ -187,7 +189,7 @@ export function Library() {
   const [state, setState] = useState<StateFilter>("all");
   const [offset, setOffset] = useState(0);
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const secondFetch = useRef(new Map<string, number>());
+  const [watches, setWatches] = useState<Record<string, RetryWatch>>({});
 
   useEffect(() => {
     if (search === query) return;
@@ -197,14 +199,6 @@ export function Library() {
     }, SEARCH_DEBOUNCE_MS);
     return () => window.clearTimeout(id);
   }, [search, query]);
-
-  useEffect(() => {
-    const timers = secondFetch.current;
-    return () => {
-      for (const timer of timers.values()) window.clearTimeout(timer);
-      timers.clear();
-    };
-  }, []);
 
   const params: ItemsQuery = {
     offset,
@@ -220,19 +214,75 @@ export function Library() {
     placeholderData: keepPreviousData,
   });
 
-  const onRetryAccepted = useCallback(
-    (itemId: string) => {
+  const data = itemsQuery.data;
+
+  // A `202` only queues the work; the row changes when the worker is done, so
+  // every unsettled retry keeps the table on a slow poll. The watch ends when
+  // the row's state actually moves, when the row leaves the page, or after
+  // RETRY_MAX_MS; there is no per-request result to wait for.
+  const watching = Object.keys(watches).length > 0;
+
+  useEffect(() => {
+    if (!watching) return;
+    const id = window.setInterval(() => {
       void queryClient.invalidateQueries({ queryKey: ["items"] });
-      const previous = secondFetch.current.get(itemId);
-      if (previous !== undefined) window.clearTimeout(previous);
-      const timer = window.setTimeout(() => {
-        secondFetch.current.delete(itemId);
-        void queryClient.invalidateQueries({ queryKey: ["items"] });
-      }, RETRY_SETTLE_MS);
-      secondFetch.current.set(itemId, timer);
+      setWatches((current) => {
+        const now = Date.now();
+        const next: Record<string, RetryWatch> = {};
+        let changed = false;
+        for (const [itemId, watch] of Object.entries(current)) {
+          if (now - watch.startedAt >= RETRY_MAX_MS) changed = true;
+          else next[itemId] = watch;
+        }
+        return changed ? next : current;
+      });
+    }, RETRY_POLL_MS);
+    return () => window.clearInterval(id);
+  }, [watching, queryClient]);
+
+  useEffect(() => {
+    if (!data) return;
+    setWatches((current) => {
+      const next = { ...current };
+      let changed = false;
+      for (const [itemId, watch] of Object.entries(current)) {
+        const row = data.items.find((item) => item.item_id === itemId);
+        if (
+          !row ||
+          row.last_error !== watch.lastError ||
+          row.image_tag !== watch.imageTag
+        ) {
+          delete next[itemId];
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+  }, [data]);
+
+  const onRetryAccepted = useCallback(
+    (item: PosterItem) => {
+      setWatches((current) => ({
+        ...current,
+        [item.item_id]: {
+          lastError: item.last_error,
+          imageTag: item.image_tag,
+          startedAt: Date.now(),
+        },
+      }));
+      void queryClient.invalidateQueries({ queryKey: ["items"] });
     },
     [queryClient],
   );
+
+  // A retry that shrinks the filtered set can strand the view on an empty page
+  // that no longer exists; fall back to the new last page instead.
+  useEffect(() => {
+    if (!data || data.items.length > 0 || data.total === 0) return;
+    if (offset <= 0) return;
+    const lastPage = Math.floor((data.total - 1) / PAGE_SIZE) * PAGE_SIZE;
+    if (lastPage < offset) setOffset(lastPage);
+  }, [data, offset]);
 
   const hasFilters = query !== "" || type !== "" || state !== "all";
 
@@ -317,13 +367,13 @@ export function Library() {
         <RetryButton
           itemId={item.item_id}
           label={itemLabel(item)}
-          onAccepted={() => onRetryAccepted(item.item_id)}
+          retrying={Boolean(watches[item.item_id])}
+          onAccepted={() => onRetryAccepted(item)}
         />
       ),
     },
   ];
 
-  const data = itemsQuery.data;
   const total = data?.total ?? 0;
   const page = Math.floor(offset / PAGE_SIZE) + 1;
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
