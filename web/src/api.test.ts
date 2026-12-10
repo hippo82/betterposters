@@ -147,6 +147,9 @@ describe("reads", () => {
     const payload = {
       entries: [],
       truncated: false,
+      dropped: false,
+      limited: false,
+      epoch: "epoch-a",
       next_after: 5,
       oldest_id: null,
     };

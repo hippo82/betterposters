@@ -32,9 +32,15 @@ function entry(id: number, overrides: Partial<LogEntry> = {}): LogEntry {
 
 function report(overrides: Partial<LogsResponse> = {}): LogsResponse {
   const entries = overrides.entries ?? [];
+  const dropped = overrides.dropped ?? false;
+  const limited = overrides.limited ?? false;
   return {
     entries,
-    truncated: false,
+    dropped,
+    limited,
+    // The server derives this; the fixture must not drift from the flags.
+    truncated: dropped || limited,
+    epoch: "epoch-a",
     next_after: entries.at(-1)?.id ?? 0,
     oldest_id: entries.at(0)?.id ?? null,
     ...overrides,
@@ -178,6 +184,29 @@ describe("Logs", () => {
     expect(within(screen.getByRole("log")).getByText("WARNING")).toBeVisible();
   });
 
+  it("offers CRITICAL and labels every level as the threshold it is", async () => {
+    const user = userEvent.setup();
+    renderLogs();
+
+    const select = await screen.findByLabelText("Level");
+    const options = within(select).getAllByRole("option");
+    expect(options.map((option) => option.textContent)).toEqual([
+      "All levels",
+      "Debug and above",
+      "Info and above",
+      "Warning and above",
+      "Error and above",
+      "Critical only",
+    ]);
+    expect(screen.getByRole("option", { name: "Warning and above" }))
+      .toHaveAttribute("title", "Warning and above");
+
+    await user.selectOptions(select, "CRITICAL");
+
+    await waitFor(() => expect(lastQuery()?.level).toBe("CRITICAL"));
+    expect(select).toHaveAttribute("title", "Critical only");
+  });
+
   it("appends the next poll after next_after without duplicating the boundary", async () => {
     vi.useFakeTimers();
     vi.mocked(getLogs)
@@ -199,13 +228,13 @@ describe("Logs", () => {
     expect(within(lineAt(lines, 3)).getByText("line 4")).toBeVisible();
   });
 
-  it("replaces the tail when truncated, resets the cursor to oldest_id and says so", async () => {
+  it("replaces the tail when the ring dropped lines, resets the cursor to oldest_id and says so", async () => {
     vi.useFakeTimers();
     vi.mocked(getLogs)
       .mockResolvedValueOnce(report({ entries: [entry(1), entry(2)] }))
       .mockResolvedValue(report({
         entries: [entry(500, { message: "after the gap" })],
-        truncated: true,
+        dropped: true,
         next_after: 500,
         oldest_id: 500,
       }));
@@ -220,9 +249,105 @@ describe("Logs", () => {
     expect(screen.queryByText("line 1")).not.toBeInTheDocument();
     expect(screen.getByText("after the gap")).toBeVisible();
     expect(screen.getByText(/older lines were dropped/i)).toBeVisible();
+    expect(screen.queryByText(/showing the newest/i)).not.toBeInTheDocument();
 
     await advance(2_000);
     expect(lastQuery()?.after).toBe(500);
+  });
+
+  it("calls a page-cap response 'limited', not 'dropped', and keeps reading forward", async () => {
+    vi.useFakeTimers();
+    vi.mocked(getLogs)
+      .mockResolvedValueOnce(report({ entries: [entry(1)] }))
+      .mockResolvedValue(report({
+        entries: [entry(600, { message: "newest page" })],
+        limited: true,
+        oldest_id: 1,
+        next_after: 600,
+      }));
+
+    renderLogs();
+    await advance(0);
+    expect(screen.getByText("line 1")).toBeVisible();
+
+    await advance(2_000);
+
+    expect(screen.getByText("newest page")).toBeVisible();
+    expect(screen.getByText(/showing the newest 500 lines/i)).toBeVisible();
+    expect(screen.queryByText(/older lines were dropped/i))
+      .not.toBeInTheDocument();
+
+    await advance(2_000);
+    expect(lastQuery()?.after).toBe(600);
+  });
+
+  it("starts a new tail when the epoch changes, so an unseen restart cannot freeze it", async () => {
+    vi.useFakeTimers();
+    vi.mocked(getLogs)
+      .mockResolvedValueOnce(report({
+        entries: [entry(1), entry(2), entry(3)],
+        epoch: "epoch-a",
+      }))
+      .mockResolvedValue(report({
+        entries: [
+          entry(1, { message: "after restart 1" }),
+          entry(2, { message: "after restart 2" }),
+        ],
+        epoch: "epoch-b",
+      }));
+
+    renderLogs();
+    await advance(0);
+    expect(screen.getAllByTestId("log-line")).toHaveLength(3);
+
+    await advance(2_000);
+
+    expect(lastQuery()?.after).toBe(3);
+    // The old process's ids are meaningless now: 1 and 2 must not be skipped
+    // as "not newer" than the cursor at 3.
+    const lines = screen.getAllByTestId("log-line");
+    expect(lines).toHaveLength(2);
+    expect(screen.queryByText("line 3")).not.toBeInTheDocument();
+    expect(within(lineAt(lines, 0)).getByText("after restart 1")).toBeVisible();
+    expect(within(lineAt(lines, 1)).getByText("after restart 2")).toBeVisible();
+
+    await advance(2_000);
+    expect(lastQuery()?.after).toBe(2);
+  });
+
+  it("re-reads at once when the first page for a new epoch came back empty", async () => {
+    vi.useFakeTimers();
+    vi.mocked(getLogs)
+      .mockResolvedValueOnce(report({
+        entries: [entry(1), entry(2), entry(3)],
+        epoch: "epoch-a",
+      }))
+      // The dead cursor (3) filtered out the new process's ids 1 and 2.
+      .mockResolvedValueOnce(report({
+        entries: [],
+        epoch: "epoch-b",
+        oldest_id: 1,
+        next_after: 3,
+      }))
+      .mockResolvedValue(report({
+        entries: [
+          entry(1, { message: "fresh 1" }),
+          entry(2, { message: "fresh 2" }),
+        ],
+        epoch: "epoch-b",
+      }));
+
+    renderLogs();
+    await advance(0);
+    await advance(2_000);
+
+    expect(lastQuery()?.after).toBe(1);
+
+    await advance(10);
+    const lines = screen.getAllByTestId("log-line");
+    expect(lines).toHaveLength(2);
+    expect(screen.queryByText("line 1")).not.toBeInTheDocument();
+    expect(within(lineAt(lines, 0)).getByText("fresh 1")).toBeVisible();
   });
 
   it("stops autoscrolling on scroll up, counts new lines and jumps to the latest", async () => {
@@ -259,6 +384,36 @@ describe("Logs", () => {
     expect(screen.queryByRole("button", { name: /jump to latest/ }))
       .not.toBeInTheDocument();
     expect(scroll.top()).toBe(1_000);
+    // The button that was clicked is gone a render later; focus belongs in the
+    // pane, not on <body>.
+    expect(screen.getByRole("log")).toHaveFocus();
+  });
+
+  it("does not count the whole page as new after a level switch", async () => {
+    vi.useFakeTimers();
+    vi.mocked(getLogs).mockResolvedValue(report({
+      entries: [entry(1), entry(2), entry(3)],
+    }));
+
+    renderLogs();
+    await advance(0);
+
+    const pane = screen.getByRole("log");
+    const scroll = mockScroll(pane, { scrollHeight: 1_000, clientHeight: 400 });
+    scroll.to(0);
+    fireEvent.scroll(pane);
+    expect(screen.getByText("Autoscroll paused")).toBeVisible();
+
+    fireEvent.change(screen.getByLabelText("Level"), {
+      target: { value: "ERROR" },
+    });
+    await advance(10);
+
+    // The remount fetched a full page, but it is a baseline, not a backlog.
+    expect(screen.getAllByTestId("log-line")).toHaveLength(3);
+    expect(screen.getByText("Autoscroll paused")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /jump to latest/ }))
+      .not.toBeInTheDocument();
   });
 
   it("caps the client buffer at 2000 lines and drops the oldest", async () => {

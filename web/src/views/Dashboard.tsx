@@ -26,6 +26,7 @@ const RUN_REASONS: Record<string, string> = {
   scheduled: "Scheduled run",
   force: "Manual run with force",
   gui: "Started from the console",
+  api: "Started from the API",
   "gui-retry": "Retrying one item",
 };
 

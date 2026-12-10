@@ -7,8 +7,34 @@ const POLL_MS = 2_000;
 const MAX_LINES = 2_000;
 const BOTTOM_SLACK_PX = 24;
 
-const LEVELS = ["ALL", "DEBUG", "INFO", "WARNING", "ERROR"] as const;
+const LEVELS = [
+  "ALL",
+  "DEBUG",
+  "INFO",
+  "WARNING",
+  "ERROR",
+  "CRITICAL",
+] as const;
 type LevelFilter = (typeof LEVELS)[number];
+
+/**
+ * The server reads `level` as a minimum severity, so a filter is a threshold:
+ * "warning" also returns errors and criticals.
+ */
+const LEVEL_LABEL: Record<LevelFilter, string> = {
+  ALL: "All levels",
+  DEBUG: "Debug and above",
+  INFO: "Info and above",
+  WARNING: "Warning and above",
+  ERROR: "Error and above",
+  CRITICAL: "Critical only",
+};
+
+/**
+ * logbuf's page size. The client never sends `limit`, so a `limited` response
+ * always holds the newest 500 matching lines.
+ */
+const PAGE_LIMIT = 500;
 
 // Colour never carries the level on its own: the level text is always there.
 const LEVEL_COLOUR: Record<string, string> = {
@@ -74,11 +100,30 @@ interface TailState {
   lines: LogEntry[];
   /** Lines arrived while autoscroll was off and have not been seen yet. */
   pending: number;
-  /** The server dropped lines older than what it still retains. */
+  /** The server's ring evicted lines older than the cursor. */
   dropped: boolean;
+  /** More matches were queued than one page holds. */
+  limited: boolean;
 }
 
-const EMPTY_TAIL: TailState = { lines: [], pending: 0, dropped: false };
+const EMPTY_TAIL: TailState = {
+  lines: [],
+  pending: 0,
+  dropped: false,
+  limited: false,
+};
+
+/**
+ * Where to resume reading the server's ring.
+ *
+ * Entry ids restart at 1 with every process, so a position is only meaningful
+ * inside the epoch that issued it: the epoch travels with the cursor and a
+ * mismatch invalidates it.
+ */
+interface Cursor {
+  epoch: string | null;
+  after: number | null;
+}
 
 function LogLine({ entry }: { entry: LogEntry }) {
   const colour = LEVEL_COLOUR[entry.level.toUpperCase()] ?? "text-ink";
@@ -117,11 +162,15 @@ function LogTail({ level, autoscroll, onAutoscrollChange }: LogTailProps) {
   // the retained tail, not replay the last poll's one-line page.
   const tailId = useId();
   const scrollRef = useRef<HTMLDivElement>(null);
-  const cursorRef = useRef<number | null>(null);
+  const cursorRef = useRef<Cursor>({ epoch: null, after: null });
   const [tail, setTail] = useState<TailState>(EMPTY_TAIL);
   const autoscrollRef = useRef(autoscroll);
   const [generation, setGeneration] = useState(0);
   const lostServerRef = useRef(false);
+  // The first page of a mount (or a level switch, which remounts this) is a
+  // baseline, not a backlog: it must not tell a paused reader that every line
+  // on screen is new.
+  const firstReportRef = useRef(true);
 
   useEffect(() => {
     autoscrollRef.current = autoscroll;
@@ -131,7 +180,7 @@ function LogTail({ level, autoscroll, onAutoscrollChange }: LogTailProps) {
     (signal?: AbortSignal) =>
       getLogs(
         {
-          after: cursorRef.current ?? undefined,
+          after: cursorRef.current.after ?? undefined,
           level: level === "ALL" ? undefined : level,
         },
         signal,
@@ -157,40 +206,77 @@ function LogTail({ level, autoscroll, onAutoscrollChange }: LogTailProps) {
   useEffect(() => {
     if (!report) return;
 
+    const firstReport = firstReportRef.current;
+
+    // A restart the polls never observed: the epoch changed, ids start at 1
+    // again and the cursor addresses a ring that no longer exists. Keeping it
+    // would freeze the tail, because no new id ever exceeds the dead one.
+    if (
+      lostServerRef.current === false &&
+      cursorRef.current.epoch !== null &&
+      report.epoch !== cursorRef.current.epoch
+    ) {
+      firstReportRef.current = false;
+      const lines = report.entries.slice(-MAX_LINES);
+      // The page is consumed, so reading continues after it. An empty page
+      // means the request still carried the dead cursor and filtered the new
+      // process's lines away, so fall back to the new ring's oldest id.
+      cursorRef.current = {
+        epoch: report.epoch,
+        after: lines.length > 0 ? report.next_after : (report.oldest_id ?? 0),
+      };
+      setTail({
+        lines,
+        pending: 0,
+        dropped: report.dropped,
+        limited: report.limited,
+      });
+      if (lines.length === 0) setGeneration((value) => value + 1);
+      return;
+    }
+
     if (lostServerRef.current) {
       lostServerRef.current = false;
-      cursorRef.current = null;
+      cursorRef.current = { epoch: report.epoch, after: null };
       setTail(EMPTY_TAIL);
       setGeneration((value) => value + 1);
       return;
     }
 
-    cursorRef.current = report.truncated
-      // `oldest_id`, never 0: the ring drops its oldest entries and the client
-      // must resume at the oldest one it can actually still get. With rows in
-      // hand `next_after` is already newer, so the floor is a no-op.
-      ? Math.max(report.oldest_id ?? 0, report.next_after)
-      : report.next_after;
+    cursorRef.current = {
+      epoch: report.epoch,
+      after: report.truncated
+        // `oldest_id`, never 0: the ring drops its oldest entries and the
+        // client must resume at the oldest one it can actually still get. With
+        // rows in hand `next_after` is already newer, so the floor is a no-op.
+        ? Math.max(report.oldest_id ?? 0, report.next_after)
+        : report.next_after,
+    };
 
     setTail((prev) => {
       if (report.truncated) {
         const lines = report.entries.slice(-MAX_LINES);
         return {
           lines,
-          pending: autoscrollRef.current ? 0 : lines.length,
-          dropped: true,
+          pending: firstReport || autoscrollRef.current ? 0 : lines.length,
+          dropped: report.dropped,
+          limited: report.limited,
         };
       }
       const { lines, added } = appendEntries(prev.lines, report.entries);
       if (added === 0) return prev;
       return {
         lines,
-        pending: autoscrollRef.current
+        pending: firstReport || autoscrollRef.current
           ? 0
           : Math.min(prev.pending + added, MAX_LINES),
         dropped: prev.dropped,
+        // The cap applied to one response; once its cursor is consumed the
+        // tail is incremental again and the notice would be stale.
+        limited: false,
       };
     });
+    firstReportRef.current = false;
   }, [report]);
 
   // Keep the newest line in view while autoscroll is on. Assignment, not
@@ -222,7 +308,11 @@ function LogTail({ level, autoscroll, onAutoscrollChange }: LogTailProps) {
     clearPending();
     onAutoscrollChange(true);
     const element = scrollRef.current;
-    if (element) element.scrollTop = element.scrollHeight;
+    if (!element) return;
+    element.scrollTop = element.scrollHeight;
+    // The pane is what the operator just moved; leaving focus on a button (or
+    // falling back to <body> once it unmounts) would lose their place.
+    element.focus();
   }
 
   const error = poll.isError ? poll.error.message : null;
@@ -270,14 +360,25 @@ function LogTail({ level, autoscroll, onAutoscrollChange }: LogTailProps) {
         </div>
       </div>
 
-      {tail.dropped
+      {tail.dropped || tail.limited
         ? (
-          <p
+          <div
             role="status"
-            className="mt-2 rounded-panel border border-warn/40 bg-surface px-2.5 py-1.5 text-[11px] text-warn"
+            className={`mt-2 rounded-panel border bg-surface px-2.5 py-1.5 text-[11px] text-muted ${
+              tail.dropped ? "border-warn/40" : "border-line"
+            }`}
           >
-            Older lines were dropped from the server's log buffer.
-          </p>
+            {tail.dropped
+              ? (
+                <p className="text-warn">
+                  Older lines were dropped from the server's log buffer.
+                </p>
+              )
+              : null}
+            {tail.limited
+              ? <p>Showing the newest {PAGE_LIMIT} lines.</p>
+              : null}
+          </div>
         )
         : null}
 
@@ -292,7 +393,12 @@ function LogTail({ level, autoscroll, onAutoscrollChange }: LogTailProps) {
         )
         : null}
 
-      {/* Quiet pane: a live line per poll would queue for a screen reader. */}
+      {
+        /* Quiet pane: a live line per poll would queue for a screen reader.
+          tabIndex 0 (not -1) keeps the scrollable region in the tab order so a
+          keyboard user can scroll it at all (WCAG 2.1.1); focus() works either
+          way. */
+      }
       <div
         ref={scrollRef}
         role="log"
@@ -330,10 +436,13 @@ export function Logs() {
           id="logs-level"
           value={level}
           onChange={(event) => setLevel(event.target.value as LevelFilter)}
+          title={LEVEL_LABEL[level]}
           className={`${CONTROL} px-2`}
         >
           {LEVELS.map((value) => (
-            <option key={value} value={value}>{value}</option>
+            <option key={value} value={value} title={LEVEL_LABEL[value]}>
+              {LEVEL_LABEL[value]}
+            </option>
           ))}
         </select>
       </label>

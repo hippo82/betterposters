@@ -96,7 +96,14 @@ export interface LogsQuery {
 
 export interface LogsResponse {
   entries: LogEntry[];
+  /** `dropped || limited`; the client reads it as "replace the tail". */
   truncated: boolean;
+  /** The server's ring evicted lines older than the cursor. */
+  dropped: boolean;
+  /** More matches were queued than one page holds. */
+  limited: boolean;
+  /** Per-process id space; a different value means ids restarted at 1. */
+  epoch: string;
   next_after: number;
   oldest_id: number | null;
 }

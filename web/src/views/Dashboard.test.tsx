@@ -222,9 +222,30 @@ describe("Dashboard", () => {
     ).toBeVisible();
     expect(screen.getByText("Yes")).toBeVisible();
     expect(screen.getAllByText("***")).toHaveLength(2);
-    expect(screen.queryByText("secret-key")).not.toBeInTheDocument();
-    expect(screen.queryByText("secret-token")).not.toBeInTheDocument();
+    // A regex, not the exact text: a row rendering "key secret-key" would still
+    // contain the secret even though no text node equals it.
+    expect(screen.queryByText(/secret-key/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/secret-token/)).not.toBeInTheDocument();
     expect(screen.getByText(/container restart/i)).toBeVisible();
+  });
+
+  it("names a run started through the API instead of title-casing the token", async () => {
+    useStatus({
+      ...FULL_STATUS,
+      progress: {
+        running: true,
+        phase: "checking",
+        total: 10,
+        processed: 1,
+        started_at: "2026-12-10T09:59:00+00:00",
+        reason: "api",
+      },
+    });
+    renderDashboard();
+
+    expect(await screen.findByText("Reason: Started from the API"))
+      .toBeVisible();
+    expect(screen.queryByText("Reason: Api")).not.toBeInTheDocument();
   });
 
   it("falls back to a generic phase label for a phase this build does not know", async () => {
