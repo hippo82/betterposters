@@ -320,7 +320,12 @@ def retry_item(
                 return {"status": "not_found", "error": reason}
             imdb_id = (item.get("ProviderIds") or {}).get("Imdb")
             if not imdb_id:
-                return {"status": "error", "error": "item has no IMDb id"}
+                reason = "item has no IMDb id"
+                # The SPA waits for a row change, not the HTTP response: without
+                # this the button sits on "Retrying..." and then silently reverts.
+                _record_retry_failure(item_id, reason)
+                logger.warning("Retry for %s failed: %s", item_id, reason)
+                return {"status": "error", "error": reason}
 
             conn = db.init_db()
             try:
@@ -576,6 +581,8 @@ def main():
                     sync_lock=sync_lock,
                     last_result=last_result,
                     start_time=START_TIME,
+                    # routes read the locked copy, never the live dict
+                    result_snapshot=result_snapshot,
                 ), port=int(config.API_PORT))
             except OSError as e:
                 print(f"Warning: could not start API server: {e}")

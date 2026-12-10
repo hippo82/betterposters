@@ -38,10 +38,18 @@ from . import config, db
 class ApiDeps:
     """Dependencies injected by main.py (avoids circular imports)."""
 
-    def __init__(self, run_once, sync_lock, last_result, start_time):
+    def __init__(
+        self, run_once, sync_lock, last_result, start_time, result_snapshot=None
+    ):
         self.run_once = run_once
         self.sync_lock = sync_lock
+        # Kept for compatibility: main.py still passes the live dict. Routes
+        # must not serialise it - the run thread may be rewriting it under
+        # main.result_lock, and json.dumps over a mutating dict raises
+        # "dictionary changed size during iteration".
         self.last_result = last_result
+        # The route-facing reader: one consistent copy per request.
+        self.result_snapshot = result_snapshot or (lambda: dict(self.last_result))
         self.start_time = start_time
 
 
@@ -222,7 +230,7 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
         if _rate_limited(self._client_key(), _status_hits, config.API_STATUS_RATE_LIMIT):
             self._send(429, {"error": "rate limit exceeded"}, retry_after=60)
             return
-        self._send(200, self.deps.last_result)
+        self._send(200, self.deps.result_snapshot())
 
     def _handle_metrics(self):
         if not self._auth_gate():
@@ -230,7 +238,9 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
         if _rate_limited(self._client_key(), _status_hits, config.API_STATUS_RATE_LIMIT):
             self._send(429, {"error": "rate limit exceeded"}, retry_after=60)
             return
-        self._send_text(200, _metrics_text(self.deps.last_result, self.deps.start_time))
+        self._send_text(
+            200, _metrics_text(self.deps.result_snapshot(), self.deps.start_time)
+        )
 
     def do_GET(self):
         path = self.path.split("?")[0]

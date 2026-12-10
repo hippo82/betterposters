@@ -1,6 +1,8 @@
 # Secrets / local files
 .env
 betterposters.db
+# SQLite sidecar lock a demo run leaves behind (and any other stray *.lock)
+*.lock
 data/
 
 # Prototype / Maintainerr integration (work in progress, not pushed)

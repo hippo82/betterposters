@@ -406,13 +406,18 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
     def _handle_logs(self, query: dict[str, list[str]]) -> None:
         after = _query_int(query, "after", default=0, minimum=0)
         level = (query.get("level") or [""])[0].strip() or None
-        entries, truncated = self.deps.log_buffer.since(after_id=after, level=level)
+        window = self.deps.log_buffer.since(after_id=after, level=level)
         self._send(
             200,
             {
-                "entries": entries,
-                "truncated": truncated,
-                "next_after": entries[-1]["id"] if entries else after,
+                "entries": window.entries,
+                # derived from dropped/limited, kept because the SPA reads it
+                "truncated": window.truncated,
+                "dropped": window.dropped,
+                "limited": window.limited,
+                # ids restart at 1 per process; the SPA compares this first
+                "epoch": self.deps.log_buffer.epoch,
+                "next_after": window.entries[-1]["id"] if window.entries else after,
                 "oldest_id": self.deps.log_buffer.oldest_id,
             },
         )

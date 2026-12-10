@@ -300,6 +300,10 @@ def test_logs_route_tail_shape(client, gui_server):
     assert body["next_after"] > 0
     assert body["oldest_id"] == body["entries"][0]["id"]
     assert body["truncated"] is False
+    assert body["dropped"] is False
+    assert body["limited"] is False
+    # entry ids are only meaningful within one process
+    assert body["epoch"] == logbuf.EPOCH
 
 
 def test_logs_empty_buffer_reports_no_oldest(client, gui_server):
@@ -308,6 +312,9 @@ def test_logs_empty_buffer_reports_no_oldest(client, gui_server):
     assert body == {
         "entries": [],
         "truncated": False,
+        "dropped": False,
+        "limited": False,
+        "epoch": logbuf.EPOCH,
         "next_after": 0,
         "oldest_id": None,
     }
@@ -324,21 +331,43 @@ def test_logs_reports_oldest_and_reset_cursor_when_truncated(client, gui_server)
     ).json()
 
     assert body["truncated"] is True
+    # evicted from the ring, not cut by the page limit
+    assert body["dropped"] is True
+    assert body["limited"] is False
     assert [entry["message"] for entry in body["entries"]] == ["m1", "m2"]
     # the cursor the SPA resets to is the oldest retained id, never 0
     assert body["oldest_id"] == first + 1
     assert body["next_after"] == first + 2
 
 
+def test_logs_reports_a_page_limit_separately_from_a_ring_drop(client, gui_server):
+    buffer = logbuf.LogBuffer(maxlen=1000)
+    for index in range(501):
+        buffer.add("INFO", "stdout", f"n{index}", now())
+    gui_server.deps.log_buffer = buffer
+
+    body = client.get(
+        f"{gui_server.url}/api/logs", params={"after": 0}, timeout=5
+    ).json()
+
+    assert body["limited"] is True
+    assert body["dropped"] is False
+    assert body["truncated"] is True
+    assert len(body["entries"]) == 500
+    assert body["entries"][-1]["message"] == "n500"
+
+
 def test_logs_passes_level_filter(client, gui_server):
     gui_server.deps.log_buffer.add("INFO", "stdout", "info", now())
     gui_server.deps.log_buffer.add("WARNING", "x", "warn", now())
+    gui_server.deps.log_buffer.add("ERROR", "x", "boom", now())
 
     body = client.get(
         f"{gui_server.url}/api/logs", params={"level": "warning"}, timeout=5
     ).json()
 
-    assert [entry["level"] for entry in body["entries"]] == ["WARNING"]
+    # a minimum severity, so the error survives the warning filter
+    assert [entry["level"] for entry in body["entries"]] == ["WARNING", "ERROR"]
 
 
 @pytest.mark.parametrize("path", ["/api/status", "/items/anything", "/"])
@@ -751,6 +780,25 @@ def test_retry_source_error_is_502_and_recorded(client, gui_server, run_env, db_
     assert response.json() == {"error": "btttr.cc source returned an error"}
     assert fetch_all(db_path, "SELECT last_error FROM posters") == [
         ("btttr.cc source returned an error",)
+    ]
+
+
+def test_retry_without_an_imdb_id_records_the_failure(
+    client, gui_server, run_env, db_path
+):
+    """A row with no IMDb id must not sit on "Retrying..." and then revert."""
+    seed_retry_row(db_path, imdb_id=None)
+    run_env(items=[jellyfin_item(imdb=None)])
+
+    response = client.post(
+        f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 202
+    wait_for_retry()
+    assert fetch_all(db_path, "SELECT imdb_id FROM posters") == [(None,)]
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [
+        ("item has no IMDb id",)
     ]
 
 

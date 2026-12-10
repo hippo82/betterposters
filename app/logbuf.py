@@ -18,7 +18,9 @@ from __future__ import annotations
 import logging
 import sys
 import threading
+import uuid
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import TracebackType
 from typing import Any, TextIO
@@ -29,6 +31,47 @@ DEFAULT_MAXLEN = 2000
 MAX_PENDING_CHARS = 64 * 1024
 
 Entry = dict[str, Any]
+
+# Severity order for the ``level`` query parameter. The filter is a *minimum*,
+# not an exact match: ``level="WARNING"`` returns WARNING, ERROR and CRITICAL.
+LEVEL_RANK: dict[str, int] = {
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "WARNING": logging.WARNING,
+    "ERROR": logging.ERROR,
+    "CRITICAL": logging.CRITICAL,
+}
+# An entry whose level is outside that hierarchy (a custom logging level, or a
+# name a caller invented) is treated as informational rather than hidden.
+_FALLBACK_RANK = logging.INFO
+
+# Identifies this process's ring. Entry ids restart at 1 when the container
+# restarts, so a client must compare the epoch before trusting a cursor: an id
+# it read from a previous process means nothing to this one. Created once per
+# process, at import, and never mutated.
+EPOCH = uuid.uuid4().hex
+
+
+@dataclass(frozen=True)
+class LogWindow:
+    """One page of the ring plus the reason it may not be the whole tail.
+
+    ``dropped``: the caller's cursor is older than the oldest retained entry,
+    so lines were lost from the ring itself. ``limited``: more matches were
+    pending than the page limit, so only the newest ``limit`` are here.
+    ``truncated`` is the single flag the SPA reads ("replace the tail"); it is
+    true for either reason and is kept as a derived property so the two causes
+    cannot drift apart.
+    """
+
+    entries: list[Entry]
+    dropped: bool
+    limited: bool
+
+    @property
+    def truncated(self) -> bool:
+        return self.dropped or self.limited
+
 
 # install() is process-wide: a second call returns the live handle rather than
 # nesting a second tee chain (which would buffer every line twice).
@@ -73,6 +116,11 @@ class LogBuffer:
     def maxlen(self) -> int:
         return self._maxlen
 
+    @property
+    def epoch(self) -> str:
+        """The process-wide epoch; identical for every buffer in this process."""
+        return EPOCH
+
     def __len__(self) -> int:
         with self._lock:
             return len(self._entries)
@@ -115,29 +163,39 @@ class LogBuffer:
         after_id: int = 0,
         level: str | None = None,
         limit: int = 500,
-    ) -> tuple[list[Entry], bool]:
-        """Return the entries newer than ``after_id`` and a truncation flag.
+    ) -> LogWindow:
+        """Return the entries newer than ``after_id`` and why the page is short.
 
-        ``truncated`` is True when entries the caller asked for were dropped
-        from the ring, or when the level filter left more than ``limit``
-        matches and only the newest ``limit`` are returned. Ids are contiguous,
-        so "dropped after ``after_id``" is exactly ``after_id < oldest - 1``.
-        With more than ``limit`` matches the newest ``limit`` are returned, so
-        the view shows the current tail; raising ``limit`` is the caller's way
-        to page further back.
+        ``level`` is a **minimum severity**, not an exact match: ``"WARNING"``
+        returns WARNING, ERROR and CRITICAL, because an operator filtering for
+        warnings wants to see the errors too. The name is case-insensitive and
+        an unrecognised one matches nothing.
+
+        Ids are contiguous, so "dropped after ``after_id``" is exactly
+        ``after_id < oldest - 1``: those lines are gone from the ring. With more
+        than ``limit`` matches the newest ``limit`` are returned (``limited``),
+        so the view shows the current tail and raising ``limit`` is the
+        caller's way to page further back.
         """
         with self._lock:
             oldest_id = self._entries[0]["id"] if self._entries else None
             entries = [dict(entry) for entry in self._entries if entry["id"] > after_id]
 
-        truncated = oldest_id is not None and after_id < oldest_id - 1
+        dropped = oldest_id is not None and after_id < oldest_id - 1
         if level is not None:
-            wanted = level.upper()
-            entries = [e for e in entries if str(e["level"]).upper() == wanted]
-        if limit is not None and len(entries) > limit:
-            truncated = True
+            threshold = LEVEL_RANK.get(level.strip().upper())
+            if threshold is None:
+                return LogWindow([], dropped, False)
+            entries = [
+                entry
+                for entry in entries
+                if LEVEL_RANK.get(str(entry["level"]).upper(), _FALLBACK_RANK)
+                >= threshold
+            ]
+        limited = limit is not None and len(entries) > limit
+        if limited:
             entries = entries[-limit:] if limit > 0 else []
-        return entries, truncated
+        return LogWindow(entries, dropped, limited)
 
 
 class _ReentryGuard:

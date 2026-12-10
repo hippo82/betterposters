@@ -22,7 +22,7 @@ def test_handler_captures_records(caplog):
     h = logbuf.install(buf)
     logging.getLogger("x").warning("boom")
     h.remove()
-    assert [e["level"] for e in buf.since(0)[0]] == ["WARNING"]
+    assert [e["level"] for e in buf.since(0).entries] == ["WARNING"]
 
 
 def test_stdout_is_tail_visible_and_still_written(capsys):
@@ -37,36 +37,86 @@ def test_stdout_is_tail_visible_and_still_written(capsys):
     finally:
         h.remove()
     assert "Summary: updated 1" in capsys.readouterr().out
-    assert [e["message"] for e in buf.since(0)[0]] == [
+    assert [e["message"] for e in buf.since(0).entries] == [
         "partial line",
         "Summary: updated 1",
     ]
 
 
-def test_since_filters_by_id_and_level_and_reports_truncation():
+def test_since_filters_by_id_and_level():
     buf = logbuf.LogBuffer(maxlen=2)
     ids = [buf.add("INFO", "a", f"m{i}", now()) for i in range(3)]
-    entries, truncated = buf.since(0)
-    assert truncated is True and [e["message"] for e in entries] == ["m1", "m2"]
-    entries, truncated = buf.since(ids[2])
-    assert entries == [] and truncated is False
+    window = buf.since(0)
+    assert window.dropped is True and window.limited is False
+    assert [e["message"] for e in window.entries] == ["m1", "m2"]
+    window = buf.since(ids[2])
+    assert window.entries == [] and window.truncated is False
 
-    # level filtering is case-insensitive and exclusive per level
+    # the level is case-insensitive and a minimum, not an exact match
     levels = logbuf.LogBuffer()
     levels.add("INFO", "a", "i", now())
     levels.add("WARNING", "a", "w", now())
     levels.add("ERROR", "a", "e", now())
-    assert [e["level"] for e in levels.since(0, level="warning")[0]] == ["WARNING"]
-    assert [e["level"] for e in levels.since(0, level="Error")[0]] == ["ERROR"]
-    assert levels.since(0, level="NOPE") == ([], False)
+    assert [e["level"] for e in levels.since(0, level="warning").entries] == [
+        "WARNING",
+        "ERROR",
+    ]
+    assert [e["level"] for e in levels.since(0, level="Error").entries] == ["ERROR"]
+    assert levels.since(0, level="NOPE").entries == []
 
-    # the limit itself is a truncation the client must be told about
-    many = logbuf.LogBuffer()
-    for i in range(3):
-        many.add("INFO", "a", f"n{i}", now())
-    entries, truncated = many.since(0, limit=2)
-    assert truncated is True
-    assert [e["message"] for e in entries] == ["n1", "n2"]
+
+def test_since_reports_lines_dropped_from_the_ring():
+    buf = logbuf.LogBuffer(maxlen=2)
+    oldest_retained = buf.add("INFO", "a", "m0", now()) + 1
+    buf.add("INFO", "a", "m1", now())
+    buf.add("INFO", "a", "m2", now())
+
+    # a cursor at 0 asked for m0, which the ring has already evicted
+    window = buf.since(0)
+
+    assert window.dropped is True
+    assert window.limited is False
+    assert [e["message"] for e in window.entries] == ["m1", "m2"]
+    # a cursor sitting on the oldest retained id lost nothing
+    assert buf.since(oldest_retained).dropped is False
+
+
+def test_since_reports_a_page_limit_without_a_ring_drop():
+    buf = logbuf.LogBuffer()
+    for index in range(3):
+        buf.add("INFO", "a", f"n{index}", now())
+
+    window = buf.since(0, limit=2)
+
+    assert window.limited is True
+    assert window.dropped is False
+    assert window.truncated is True
+    assert [e["message"] for e in window.entries] == ["n1", "n2"]
+
+
+def test_epoch_is_process_scoped_not_per_buffer():
+    """Ids restart at 1 per buffer, so only the module epoch can identify it."""
+    first, second = logbuf.LogBuffer(), logbuf.LogBuffer()
+
+    assert first.epoch == second.epoch == logbuf.EPOCH
+    # the ids themselves are per instance: both hand out 1 for their first line
+    assert first.add("INFO", "a", "x", now()) == 1
+    assert second.add("INFO", "a", "y", now()) == 1
+
+
+def test_level_filter_is_a_minimum_not_an_exact_match():
+    """An operator asking for WARNING wants ERROR too, not only WARNING."""
+    buf = logbuf.LogBuffer()
+    for level in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+        buf.add(level, "a", level.lower(), now())
+
+    entries = buf.since(0, level="warning").entries
+
+    assert [entry["level"] for entry in entries] == [
+        "WARNING",
+        "ERROR",
+        "CRITICAL",
+    ]
 
 
 def test_tee_does_not_recurse_when_buffer_logs(capsys):
@@ -86,7 +136,7 @@ def test_tee_does_not_recurse_when_buffer_logs(capsys):
         h.remove()
     # The guard suppresses capture, not pass-through: the echo reaches the
     # terminal but is not buffered (and therefore never echoed again).
-    assert [e["message"] for e in buf.since(0)[0]] == ["outer"]
+    assert [e["message"] for e in buf.since(0).entries] == ["outer"]
     out = capsys.readouterr().out
     assert "outer" in out and "inner" in out
 
@@ -106,7 +156,7 @@ def test_logging_from_add_does_not_recurse():
         logging.getLogger("x").warning("boom")
     finally:
         h.remove()
-    assert [e["message"] for e in buf.since(0)[0]] == ["boom"]
+    assert [e["message"] for e in buf.since(0).entries] == ["boom"]
 
 
 def test_add_is_called_without_the_tee_lock():
@@ -133,7 +183,7 @@ def test_add_is_called_without_the_tee_lock():
     finally:
         h.remove()
     assert buf.tee_locked is False
-    assert [e["message"] for e in buf.since(0)[0]] == ["unlocked"]
+    assert [e["message"] for e in buf.since(0).entries] == ["unlocked"]
 
 
 def test_partial_line_is_flushed_on_remove(capsys):
@@ -144,7 +194,7 @@ def test_partial_line_is_flushed_on_remove(capsys):
     finally:
         h.remove()
     assert capsys.readouterr().out == "partial"
-    assert [e["message"] for e in buf.since(0)[0]] == ["partial"]
+    assert [e["message"] for e in buf.since(0).entries] == ["partial"]
 
 
 def test_stderr_lines_are_filed_as_errors(capsys):
@@ -154,7 +204,7 @@ def test_stderr_lines_are_filed_as_errors(capsys):
         print("traceback: boom", file=sys.stderr)
     finally:
         h.remove()
-    assert [e["level"] for e in buf.since(0, level="ERROR")[0]] == ["ERROR"]
+    assert [e["level"] for e in buf.since(0, level="ERROR").entries] == ["ERROR"]
     assert "traceback: boom" in capsys.readouterr().err
 
 
@@ -168,5 +218,5 @@ def test_install_twice_returns_the_live_handle(capsys):
     finally:
         first.remove()
     # A nested tee would have buffered the line twice.
-    assert [e["message"] for e in buf.since(0)[0]] == ["once"]
+    assert [e["message"] for e in buf.since(0).entries] == ["once"]
     assert capsys.readouterr().out == "once\n"
