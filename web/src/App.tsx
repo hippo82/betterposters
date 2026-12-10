@@ -4,6 +4,7 @@ import { getStatus } from "./api";
 import { usePolling } from "./hooks/usePolling";
 import { Dashboard } from "./views/Dashboard";
 import { Library } from "./views/Library";
+import { Logs } from "./views/Logs";
 
 const STATUS_POLL_MS = 15_000;
 
@@ -12,19 +13,16 @@ const TABS = [
     id: "dashboard",
     label: "Dashboard",
     icon: Activity,
-    blurb: "Run status, progress and the controls to start a refresh.",
   },
   {
     id: "library",
     label: "Library",
     icon: Database,
-    blurb: "Every poster the last runs have touched, one row per item.",
   },
   {
     id: "logs",
     label: "Logs",
     icon: ScrollText,
-    blurb: "The live process log, newest line at the bottom.",
   },
 ] as const;
 
@@ -158,17 +156,7 @@ export function App() {
                 <h1 className="text-[15px] font-semibold">{entry.label}</h1>
                 {selected && entry.id === "dashboard" && <Dashboard />}
                 {selected && entry.id === "library" && <Library />}
-                {selected && entry.id === "logs" && (
-                  <>
-                    <p className="mt-2 max-w-[65ch] text-[13px] text-muted">
-                      {entry.blurb}
-                    </p>
-                    <p className="mt-4 max-w-[65ch] text-[13px] text-muted">
-                      This view is not built yet. The next changes replace this
-                      panel with the real interface.
-                    </p>
-                  </>
-                )}
+                {selected && entry.id === "logs" && <Logs />}
               </section>
             );
           })}
