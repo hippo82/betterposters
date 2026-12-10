@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import http.client
 import http.server
+import socket
 import threading
 import time
 import types
@@ -28,6 +29,7 @@ from tests.support import fetch_all
 SECRET_KEY = "real-api-key"
 HDR = {"X-Requested-With": "betterposters-gui"}
 REAL_FETCH_POSTER = btttr.fetch_poster
+JELLYFIN_ITEM = "0123456789abcdef0123456789abcdef"
 
 
 def now():
@@ -449,7 +451,16 @@ def test_health_rejected_for_non_loopback(client, gui_server, monkeypatch):
     assert response.json() == {"error": "healthcheck is loopback only"}
 
 
-@pytest.mark.parametrize("path", ["/api/status", "/items/anything", "/"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/status",
+        "/items/anything",
+        "/",
+        "/api/preview/poster/tt1",
+        f"/api/preview/jellyfin/{JELLYFIN_ITEM}",
+    ],
+)
 def test_alien_host_is_rejected(client, gui_server, path):
     response = client.get(
         f"{gui_server.url}{path}",
@@ -572,7 +583,9 @@ def test_unsupported_method_returns_405_and_closes(client, gui_server):
     )
 
     assert response.status_code == 405
-    assert response.headers["Allow"] == "GET, POST"
+    # /api/status is a read: advertising POST here would invite a request the
+    # handler cannot serve.
+    assert response.headers["Allow"] == "GET"
     # the request body was not read, so the connection must not be reused
     assert response.headers["Connection"].lower() == "close"
 
@@ -1735,10 +1748,19 @@ def test_info_falls_back_to_the_request_host_and_api_port(
     "path,allow",
     [
         pytest.param("/api/settings", "GET, PATCH", id="settings"),
+        pytest.param("/api/settings/test-jellyfin", "POST", id="probe"),
         pytest.param("/api/tokens", "GET, POST", id="tokens"),
         pytest.param("/api/tokens/abc", "DELETE", id="one-token"),
-        pytest.param("/api/status", "GET, POST", id="other-api-path"),
-        pytest.param("/api/settings/test-jellyfin", "GET, POST", id="probe"),
+        pytest.param("/api/run", "POST", id="run"),
+        pytest.param("/api/status", "GET", id="status"),
+        pytest.param("/api/items", "GET", id="items"),
+        pytest.param("/api/items/id-1/refresh", "POST", id="refresh-one-item"),
+        pytest.param("/api/logs", "GET", id="logs"),
+        pytest.param("/api/info", "GET", id="info"),
+        pytest.param("/api/preview/poster/tt1", "GET", id="poster-preview"),
+        pytest.param("/api/preview/jellyfin/" + "a" * 32, "GET", id="jellyfin-preview"),
+        pytest.param("/health", "GET", id="health"),
+        pytest.param("/api/nope", "GET, POST", id="unknown"),
     ],
 )
 def test_405_advertises_the_methods_of_the_path(client, gui_server, path, allow):
@@ -1849,8 +1871,7 @@ def test_a_saved_lockout_policy_applies_to_the_running_api(
     wrong = {"X-API-Token": "wrong"}
     with serving_api() as api_url:
         responses = [
-            client.get(f"{api_url}/status", headers=wrong, timeout=5)
-            for _ in range(3)
+            client.get(f"{api_url}/status", headers=wrong, timeout=5) for _ in range(3)
         ]
 
     # the stored limit decides when the lockout starts...
@@ -1878,3 +1899,496 @@ def test_a_saved_refresh_limit_applies_to_the_running_api(
 
     assert first.status_code == 202
     assert second.status_code == 429
+
+
+# --- previews --------------------------------------------------------------
+
+
+class PreviewResponse:
+    """A scripted upstream image response."""
+
+    def __init__(
+        self,
+        status_code=200,
+        body=b"RIFF----WEBP",
+        content_type="image/webp",
+        location=None,
+    ):
+        self.status_code = status_code
+        self.content = body
+        self.headers = {}
+        if content_type is not None:
+            self.headers["Content-Type"] = content_type
+        if location is not None:
+            self.headers["Location"] = location
+
+
+class PreviewRecorder:
+    """Stands in for gui.PREVIEW_SESSION and records every call in order."""
+
+    def __init__(self, *outcomes):
+        self._outcomes = list(outcomes)
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append({"url": url, **kwargs})
+        if not self._outcomes:
+            raise AssertionError(f"unexpected preview fetch for {url}")
+        outcome = self._outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+@pytest.fixture(autouse=True)
+def reset_preview_cache():
+    """The preview cache is process state; no test may inherit another's entry."""
+    gui.PREVIEW_CACHE.clear()
+    yield
+    gui.PREVIEW_CACHE.clear()
+
+
+def recording_preview_session(monkeypatch, *outcomes):
+    """Install a recording preview session; the route must use only this one."""
+    session = PreviewRecorder(*outcomes)
+    monkeypatch.setattr(gui, "PREVIEW_SESSION", session)
+    return session
+
+
+def test_poster_preview_requests_the_exact_btttr_url(client, gui_server, monkeypatch):
+    session = recording_preview_session(
+        monkeypatch, PreviewResponse(body=b"webp-bytes")
+    )
+
+    response = client.get(
+        f"{gui_server.url}/api/preview/poster/tt0133093"
+        "?trend=0&quality=1&genre=0&rating=1&age=1&rs=IM&lang=pl",
+        timeout=5,
+    )
+
+    assert response.status_code == 200
+    assert response.content == b"webp-bytes"
+    # the upstream type and the proxy's own caching rule
+    assert response.headers["Content-Type"] == "image/webp"
+    assert response.headers["Cache-Control"] == "no-store"
+    assert session.calls == [
+        {
+            "url": "https://btttr.cc/poster-rqa/imdb/poster-default/tt0133093.jpg"
+            "?tag=none&lang=pl&rs=IM",
+            "timeout": 5.0,
+            "allow_redirects": False,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param("", id="no-query"),
+        pytest.param(
+            "?trend=&quality=&genre=&rating=&age=&rs=&lang=", id="empty-values"
+        ),
+    ],
+)
+def test_poster_preview_defaults_to_the_stored_options(
+    client, gui_server, db_path, monkeypatch, query
+):
+    store_settings(
+        db_path,
+        poster_lang="de",
+        poster_trend_tags=False,
+        poster_quality_tags=True,
+        poster_show_genre=False,
+        poster_show_rating=True,
+        poster_age_rating=True,
+        poster_rating_source="RT",
+    )
+    session = recording_preview_session(monkeypatch, PreviewResponse())
+
+    response = client.get(f"{gui_server.url}/api/preview/poster/tt1{query}", timeout=5)
+
+    assert response.status_code == 200
+    assert session.calls[0]["url"] == (
+        "https://btttr.cc/poster-rqa/imdb/poster-default/tt1.jpg?tag=none&lang=de&rs=RT"
+    )
+
+
+def test_poster_preview_overrides_only_the_named_options(
+    client, gui_server, db_path, monkeypatch
+):
+    store_settings(db_path, poster_lang="fr", poster_trend_tags=False)
+    session = recording_preview_session(monkeypatch, PreviewResponse())
+
+    response = client.get(
+        f"{gui_server.url}/api/preview/poster/tt1?lang=en&trend=1", timeout=5
+    )
+
+    assert response.status_code == 200
+    # the stored "fr" and "trend off" are overridden, and both values are now
+    # their defaults, which the builder omits from the URL entirely
+    assert session.calls[0]["url"] == (
+        "https://btttr.cc/poster/imdb/poster-default/tt1.jpg"
+    )
+
+
+def test_poster_preview_serves_a_second_identical_call_from_cache(
+    client, gui_server, monkeypatch
+):
+    session = recording_preview_session(
+        monkeypatch,
+        PreviewResponse(body=b"first"),
+        PreviewResponse(body=b"second"),
+        PreviewResponse(body=b"third"),
+    )
+    url = f"{gui_server.url}/api/preview/poster/tt1?quality=1"
+
+    first = client.get(url, timeout=5)
+    second = client.get(url, timeout=5)
+
+    assert [first.content, second.content] == [b"first", b"first"]
+    assert len(session.calls) == 1
+
+    # a different option set is a different image and a different key
+    other = client.get(f"{gui_server.url}/api/preview/poster/tt1?quality=0", timeout=5)
+    assert other.content == b"second"
+    assert len(session.calls) == 2
+
+    # so is a different id under the same options
+    third = client.get(f"{gui_server.url}/api/preview/poster/tt2?quality=1", timeout=5)
+    assert third.content == b"third"
+    assert len(session.calls) == 3
+
+
+@pytest.mark.parametrize(
+    "imdb_id",
+    [
+        "nope",
+        "tt",
+        "tt0133093x",
+        "tt12345678901",
+        "tt12%2F..",
+        "tt%20",
+        "tt-1",
+    ],
+)
+def test_poster_preview_rejects_a_malformed_imdb_id(
+    client, gui_server, monkeypatch, imdb_id
+):
+    session = recording_preview_session(monkeypatch, PreviewResponse())
+
+    response = client.get(f"{gui_server.url}/api/preview/poster/{imdb_id}", timeout=5)
+
+    assert response.status_code == 400
+    assert response.json() == {"error": "invalid imdb id"}
+    assert session.calls == []
+
+
+@pytest.mark.parametrize(
+    "query,parameter",
+    [
+        pytest.param("lang=klingon", "lang", id="language"),
+        pytest.param("rs=imdb", "rs", id="rating-source-case"),
+        pytest.param("trend=maybe", "trend", id="flag"),
+        pytest.param("quality=2", "quality", id="flag-number"),
+    ],
+)
+def test_poster_preview_rejects_an_unknown_option_value(
+    client, gui_server, monkeypatch, query, parameter
+):
+    session = recording_preview_session(monkeypatch, PreviewResponse())
+
+    response = client.get(f"{gui_server.url}/api/preview/poster/tt1?{query}", timeout=5)
+
+    assert response.status_code == 400
+    assert response.json() == {"error": f"invalid query parameter: {parameter}"}
+    assert session.calls == []
+
+
+def test_poster_preview_maps_an_upstream_404(client, gui_server, monkeypatch):
+    session = recording_preview_session(
+        monkeypatch,
+        PreviewResponse(status_code=404, content_type="text/plain"),
+        PreviewResponse(status_code=404, content_type="text/plain"),
+    )
+    url = f"{gui_server.url}/api/preview/poster/tt1"
+
+    first = client.get(url, timeout=5)
+    second = client.get(url, timeout=5)
+
+    assert [first.status_code, second.status_code] == [404, 404]
+    assert first.json() == {"error": "poster not found"}
+    # a failure is not an image: it must not be cached
+    assert len(session.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "outcome,message",
+    [
+        pytest.param(
+            PreviewResponse(status_code=500),
+            "poster service returned HTTP 500",
+            id="upstream-500",
+        ),
+        pytest.param(
+            PreviewResponse(status_code=302, location="https://evil.example/x"),
+            "poster service returned HTTP 302",
+            id="redirect-not-followed",
+        ),
+        pytest.param(
+            requests.exceptions.Timeout("slow"),
+            "poster service timed out",
+            id="timeout",
+        ),
+        pytest.param(
+            requests.exceptions.ConnectionError("down"),
+            "poster service unreachable",
+            id="unreachable",
+        ),
+    ],
+)
+def test_poster_preview_maps_an_upstream_failure_to_502(
+    client, gui_server, monkeypatch, outcome, message
+):
+    session = recording_preview_session(monkeypatch, outcome)
+
+    response = client.get(f"{gui_server.url}/api/preview/poster/tt1", timeout=5)
+
+    assert response.status_code == 502
+    assert response.json() == {"error": message}
+    assert len(session.calls) == 1
+    assert "evil.example" not in response.text
+
+
+@pytest.mark.parametrize(
+    "upstream,expected",
+    [
+        pytest.param("image/avif", "image/avif", id="kept"),
+        pytest.param("IMAGE/PNG", "image/png", id="lower-cased"),
+        pytest.param("text/html", "image/webp", id="not-an-image"),
+        pytest.param("image/webp\r\nX-Evil: 1", "image/webp", id="header-injection"),
+        pytest.param("", "image/webp", id="missing"),
+    ],
+)
+def test_preview_echoes_only_a_plausible_image_type(
+    client, gui_server, monkeypatch, upstream, expected
+):
+    recording_preview_session(monkeypatch, PreviewResponse(content_type=upstream))
+
+    response = client.get(f"{gui_server.url}/api/preview/poster/tt1", timeout=5)
+
+    assert response.status_code == 200
+    assert response.headers["Content-Type"] == expected
+    assert "X-Evil" not in response.headers
+
+
+def test_preview_cache_expires_after_its_ttl(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(gui, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    cache = gui.PreviewCache(ttl=10.0, max_entries=4)
+    cache.put(("k",), "image/webp", b"body")
+
+    clock[0] = 9.9
+    assert cache.get(("k",)) == ("image/webp", b"body")
+
+    clock[0] = 10.0
+    assert cache.get(("k",)) is None
+
+
+def test_preview_cache_evicts_the_oldest_entry_and_skips_oversized_bodies():
+    cache = gui.PreviewCache(ttl=60.0, max_entries=2)
+    cache.put(("a",), "image/webp", b"a")
+    cache.put(("b",), "image/webp", b"b")
+    # refreshing an entry does not cost another one its place
+    cache.put(("a",), "image/webp", b"a2")
+    cache.put(("c",), "image/webp", b"c")
+
+    assert cache.get(("a",)) == ("image/webp", b"a2")
+    assert cache.get(("b",)) is None
+    assert cache.get(("c",)) == ("image/webp", b"c")
+
+    cache.put(("big",), "image/webp", b"x" * (gui._PREVIEW_MAX_BODY + 1))
+    assert cache.get(("big",)) is None
+
+
+def test_jellyfin_cover_sends_the_stored_key(client, gui_server, db_path, monkeypatch):
+    store_settings(
+        db_path, jellyfin_url="http://jellyfin.test", jellyfin_api_key="cover-key"
+    )
+    session = recording_preview_session(
+        monkeypatch, PreviewResponse(body=b"\x89PNG-body", content_type="image/png")
+    )
+
+    response = client.get(
+        f"{gui_server.url}/api/preview/jellyfin/{JELLYFIN_ITEM}", timeout=5
+    )
+
+    assert response.status_code == 200
+    assert response.content == b"\x89PNG-body"
+    assert response.headers["Content-Type"] == "image/png"
+    assert response.headers["Cache-Control"] == "no-store"
+    assert session.calls == [
+        {
+            "url": f"http://jellyfin.test/Items/{JELLYFIN_ITEM}/Images/Primary",
+            "headers": {"Authorization": 'MediaBrowser Token="cover-key"'},
+            "timeout": 5.0,
+            "allow_redirects": False,
+        }
+    ]
+    # the key travels in a header and appears nowhere in the answer
+    assert b"cover-key" not in response.content
+
+
+def test_jellyfin_cover_does_not_follow_a_redirect_to_another_host(
+    client, gui_server, db_path, monkeypatch
+):
+    store_settings(
+        db_path, jellyfin_url="http://jellyfin.test", jellyfin_api_key="cover-key"
+    )
+    session = recording_preview_session(
+        monkeypatch,
+        PreviewResponse(status_code=302, location="http://evil.example/cover.webp"),
+    )
+
+    response = client.get(
+        f"{gui_server.url}/api/preview/jellyfin/{JELLYFIN_ITEM}", timeout=5
+    )
+
+    assert response.status_code == 502
+    assert response.json() == {"error": "Jellyfin returned HTTP 302"}
+    assert len(session.calls) == 1
+    assert "evil.example" not in response.text
+
+
+def test_jellyfin_cover_requires_a_configured_server(
+    client, gui_server, db_path, monkeypatch
+):
+    store_settings(db_path, jellyfin_url="")
+    session = recording_preview_session(monkeypatch, PreviewResponse())
+
+    response = client.get(
+        f"{gui_server.url}/api/preview/jellyfin/{JELLYFIN_ITEM}", timeout=5
+    )
+
+    assert response.status_code == 502
+    assert response.json() == {"error": "Jellyfin is not configured"}
+    assert session.calls == []
+
+
+@pytest.mark.parametrize(
+    "item_id",
+    [
+        "short!",
+        "a" * 65,
+        "..%2F..%2Fetc%2Fpasswd",
+        "0123456789abcdef0123456789abcde%2F",
+        "0123456789abcdef0123456789abcde%E2%82%AC",
+        "",
+    ],
+)
+def test_jellyfin_cover_rejects_a_malformed_item_id(
+    client, gui_server, db_path, monkeypatch, item_id
+):
+    store_settings(
+        db_path, jellyfin_url="http://jellyfin.test", jellyfin_api_key="cover-key"
+    )
+    session = recording_preview_session(monkeypatch, PreviewResponse())
+
+    response = client.get(f"{gui_server.url}/api/preview/jellyfin/{item_id}", timeout=5)
+
+    assert response.status_code == 400
+    assert response.json() == {"error": "invalid item id"}
+    assert session.calls == []
+
+
+def test_jellyfin_cover_cache_is_invalidated_by_a_settings_change(
+    client, gui_server, db_path, monkeypatch
+):
+    store_settings(
+        db_path, jellyfin_url="http://jellyfin.test", jellyfin_api_key="cover-key"
+    )
+    session = recording_preview_session(
+        monkeypatch, PreviewResponse(body=b"one"), PreviewResponse(body=b"two")
+    )
+    url = f"{gui_server.url}/api/preview/jellyfin/{JELLYFIN_ITEM}"
+
+    assert client.get(url, timeout=5).content == b"one"
+    assert client.get(url, timeout=5).content == b"one"
+    assert len(session.calls) == 1
+
+    # any save bumps the revision, which is part of the key
+    store_settings(db_path, check_workers=3)
+
+    assert client.get(url, timeout=5).content == b"two"
+    assert len(session.calls) == 2
+
+
+def test_an_unknown_preview_kind_is_404(client, gui_server):
+    response = client.get(f"{gui_server.url}/api/preview/trailer/tt1", timeout=5)
+
+    assert response.status_code == 404
+    assert response.json() == {"error": "not found"}
+
+
+def test_preview_routes_are_read_only(client, gui_server):
+    response = client.post(
+        f"{gui_server.url}/api/preview/poster/tt1", data=b"{}", timeout=5
+    )
+
+    assert response.status_code == 405
+    assert response.headers["Allow"] == "GET"
+
+
+# --- carry-in from the Task 6 review ---------------------------------------
+
+
+def test_request_scheme_ignores_a_malformed_public_url(monkeypatch):
+    monkeypatch.setattr(config, "PUBLIC_API_URL", "https://[::1")
+
+    assert gui._request_scheme("https") == "https"
+    assert gui._request_scheme(None) == "http"
+
+
+@pytest.mark.parametrize("public_url", ["https://[::1", "not a url", "https://"])
+def test_info_answers_200_despite_an_unusable_public_api_url(
+    client, gui_server, monkeypatch, public_url
+):
+    monkeypatch.setattr(config, "PUBLIC_API_URL", public_url)
+    monkeypatch.setattr(config, "API_PORT", "9123")
+
+    response = client.get(f"{gui_server.url}/api/info", timeout=5)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["public_api_url"] == "http://127.0.0.1:9123"
+    assert public_url not in response.text
+
+
+@pytest.mark.parametrize("method", [b"GET", b"POST", b"PUT", b"DELETE"])
+def test_a_target_urlsplit_cannot_parse_is_answered_not_dropped(gui_server, method):
+    """An absolute-form target with a broken bracket must still get an answer.
+
+    ``urlsplit("http://[abc/x")`` raises ``ValueError``, and
+    ``BaseHTTPRequestHandler`` hands an absolute-form request target to ``do_*``
+    unchanged (only a leading ``//`` is collapsed, which ``http.server`` does
+    before the handler runs). The request line is attacker-controlled, so the
+    handler must answer - the SPA fallback for a read, 405 for a verb it does not
+    serve - rather than raise out of ``do_*`` and drop the connection without a
+    response line. Written to a raw socket so no client normalises the target.
+    """
+    port = int(gui_server.url.rsplit(":", 1)[1])
+    request = (
+        method
+        + b" http://[abc/x HTTP/1.1\r\nHost: 127.0.0.1:"
+        + str(port).encode()
+        + b"\r\nConnection: close\r\n\r\n"
+    )
+
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(request)
+        data = b""
+        while chunk := sock.recv(4096):
+            data += chunk
+
+    assert data.startswith(b"HTTP/1.")
+    assert data.split(b" ", 2)[1] in (b"200", b"404", b"405", b"503")
+    assert b"BetterPostersGUI/1.0" in data

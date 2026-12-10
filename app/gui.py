@@ -19,6 +19,8 @@ Routes (all guarded by the ``Host`` allowlist, except ``/health``):
   GET /api/info      public URLs, versions and masked curl examples
   POST /api/run      start one run in a daemon thread (custom header required)
   POST /api/items/{id}/refresh  force-refresh one item (custom header required)
+  GET /api/preview/poster/{imdb_id}?<opts>  the btttr.cc image, proxied read-only
+  GET /api/preview/jellyfin/{item_id}       the Jellyfin cover, proxied read-only
   GET /<anything>    a file from ``GUI_DIST``, or ``index.html`` for the SPA
 
 Configuration (in config.py):
@@ -28,12 +30,19 @@ Configuration (in config.py):
   GUI_ALLOWED_HOSTS   comma-separated Host allowlist; anything else gets 421
   GUI_DEV_ORIGIN      reserved for the mutating routes and the vite dev server
 
-The mutating routes - the settings PATCH, the token POST and DELETE, and the
-Jellyfin probe (whose body may name a key) - also require ``X-Requested-With:
-betterposters-gui`` and, when ``Origin`` is present, the GUI's own origin or a
-``GUI_DEV_ORIGIN`` entry. The probe reads the stored row when the body names no
-value, follows redirects only within the configured host, and answers
-``{"ok": false}`` instead of raising when the server is unreachable.
+The mutating routes - the settings PATCH, the token POST and DELETE, the item
+refresh, ``/api/run`` and the Jellyfin probe (whose body may name a key) - also
+require ``X-Requested-With: betterposters-gui`` and, when ``Origin`` is present,
+the GUI's own origin or a ``GUI_DEV_ORIGIN`` entry. The probe reads the stored
+row when the body names no value, follows redirects only within the configured
+host, and answers ``{"ok": false}`` instead of raising when the server is
+unreachable.
+
+The preview routes are reads: they proxy exactly two upstreams - ``btttr.cc``
+and the configured Jellyfin URL - and no request parameter can name a third.
+Both carry the upstream content type, ``Cache-Control: no-store`` for the
+browser, and a short in-memory cache of their own (the browser is not allowed to
+keep an image that a settings change has outdated).
 """
 
 from __future__ import annotations
@@ -42,6 +51,7 @@ import http.server
 import json
 import logging
 import mimetypes
+import re
 import sqlite3
 import threading
 import time
@@ -53,8 +63,9 @@ from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
 
 import requests
 
-from . import config, db, logbuf, settings, tokens
+from . import config, db, logbuf, posters, settings, tokens
 from .net import is_loopback
+from .posters import PosterOptions
 from .settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -74,11 +85,47 @@ _BUILD_HINT = (
     "(default: gui_dist next to main.py).\n"
 )
 
+_PREVIEW_TIMEOUT = 5.0
+_PREVIEW_TTL = 10 * 60.0
+_PREVIEW_CACHE_SIZE = 64
+# An image bigger than this is still proxied, just not retained: the cache is a
+# convenience for a polling console, not a second copy of the library.
+_PREVIEW_MAX_BODY = 4 * 1024 * 1024
+_POSTER_PREVIEW_PREFIX = "/api/preview/poster/"
+_JELLYFIN_PREVIEW_PREFIX = "/api/preview/jellyfin/"
+# btttr ids are ``tt`` and 1-10 digits; Jellyfin's are 32 hex characters, with
+# the looser alphanumeric form accepted for an id from another server version.
+_IMDB_ID = re.compile(r"^tt\d{1,10}$")
+_ITEM_ID = re.compile(r"^(?:[0-9a-f]{32}|[A-Za-z0-9]{1,64})$")
+# A Content-Type that is safe to echo: an image type and nothing else, so an
+# upstream header cannot inject a second header or a charset we did not mean.
+_IMAGE_TYPE = re.compile(r"image/[a-z0-9][a-z0-9.+-]{0,31}")
+_FLAG_TRUE = frozenset({"1", "true", "yes", "on"})
+_FLAG_FALSE = frozenset({"0", "false", "no", "off"})
+
 _SETTINGS_FIELDS: tuple[str, ...] = tuple(field.name for field in fields(Settings))
 _KEY_FIELD = "jellyfin_api_key"
 
-# Seam for the probe tests: the same session the production route uses.
+# The ``Allow`` header for a path asked with the wrong method. Kept as data so
+# it is one look at the routes rather than a set of branches that can drift; an
+# over-claiming header (advertising POST where only GET is served) is a lie to
+# every client that trusts it.
+_EXACT_METHODS: dict[str, str] = {
+    "/health": "GET",
+    "/api/status": "GET",
+    "/api/items": "GET",
+    "/api/logs": "GET",
+    "/api/settings": "GET, PATCH",
+    "/api/settings/test-jellyfin": "POST",
+    "/api/tokens": "GET, POST",
+    "/api/run": "POST",
+    "/api/info": "GET",
+}
+_READ_ONLY_FALLBACK = "GET, POST"
+
+# Seams for the tests: the sessions the production routes use.
 PROBE_SESSION = requests.Session()
+PREVIEW_SESSION = requests.Session()
 
 
 class GuiDeps:
@@ -155,14 +202,24 @@ def _token_id(path: str) -> str | None:
 
 
 def _allowed_methods(path: str) -> str:
-    """The ``Allow`` header for a path that was asked with the wrong method."""
-    if path == "/api/settings":
-        return "GET, PATCH"
-    if path == "/api/tokens":
-        return "GET, POST"
+    """The ``Allow`` header for a path that was asked with the wrong method.
+
+    Derived from :data:`_EXACT_METHODS` plus the routes whose path carries an
+    id or a preview kind, so the header can only advertise what the handler
+    actually serves: ``GET`` for ``/api/status``, not the ``GET, POST`` an older
+    version claimed. A path that names no route keeps the pessimistic pair - it
+    answers 405 whatever the method, and no client can act on it anyway.
+    """
+    exact = _EXACT_METHODS.get(path)
+    if exact is not None:
+        return exact
     if _token_id(path) is not None:
         return "DELETE"
-    return "GET, POST"
+    if _retry_item_id(path) is not None:
+        return "POST"
+    if path.startswith((_POSTER_PREVIEW_PREFIX, _JELLYFIN_PREVIEW_PREFIX)):
+        return "GET"
+    return _READ_ONLY_FALLBACK
 
 
 def _token_name_error(name: Any) -> str | None:
@@ -249,6 +306,27 @@ def _jellyfin_probe(url: str, api_key: str) -> dict[str, Any]:
     }
 
 
+def _public_base_url() -> str:
+    """``PUBLIC_API_URL`` when it is a usable ``http(s)`` base, else ``""``.
+
+    ``urlsplit`` is not total: an unbalanced IPv6 bracket (``https://[::1``)
+    raises ``ValueError``, and a value with no scheme or host describes no address
+    at all. A bad environment value is a display bug, so it is ignored here and
+    every caller falls back to the request itself instead of dropping the
+    connection on a 500.
+    """
+    value = config.PUBLIC_API_URL
+    if not value:
+        return ""
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return ""
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        return ""
+    return value.rstrip("/")
+
+
 def _request_scheme(forwarded_proto: str | None) -> str:
     """The scheme the info page should print.
 
@@ -257,10 +335,10 @@ def _request_scheme(forwarded_proto: str | None) -> str:
     and only the two values that header is specified to carry are trusted; a
     missing or unexpected value keeps the plain-HTTP default.
     """
-    if config.PUBLIC_API_URL:
-        scheme = urlsplit(config.PUBLIC_API_URL).scheme.lower()
-        if scheme in ("http", "https"):
-            return scheme
+    public = _public_base_url()
+    if public:
+        # Already parsed and checked in ``_public_base_url``: one of http/https.
+        return urlsplit(public).scheme.lower()
     forwarded = (forwarded_proto or "").strip().lower()
     if forwarded in ("http", "https"):
         return forwarded
@@ -274,8 +352,9 @@ def _public_api_url(host: str, scheme: str) -> str:
     port is replaced rather than reused. With no ``API_PORT`` the API is off and
     only ``PUBLIC_API_URL`` can describe it; the Host is then the best answer.
     """
-    if config.PUBLIC_API_URL:
-        return config.PUBLIC_API_URL.rstrip("/")
+    public = _public_base_url()
+    if public:
+        return public
     api_port = _port_number(config.API_PORT)
     base = host if api_port is None else _strip_port(host)
     if not base:
@@ -402,6 +481,121 @@ def _query_int(
     return value
 
 
+class _PreviewQueryError(ValueError):
+    """A preview query value that names no valid option; the route answers 400."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        super().__init__(name)
+
+
+def _query_flag(query: dict[str, list[str]], name: str, default: bool) -> bool:
+    """``1/0`` or ``true/false``; absent or empty keeps the stored value."""
+    raw = (query.get(name) or [""])[0].strip().lower()
+    if not raw:
+        return default
+    if raw in _FLAG_TRUE:
+        return True
+    if raw in _FLAG_FALSE:
+        return False
+    raise _PreviewQueryError(name)
+
+
+def _preview_options(query: dict[str, list[str]]) -> PosterOptions:
+    """The option set a poster preview asks for: the query over the settings.
+
+    A key that is absent or empty keeps the stored value, so the console can send
+    its whole form while anything it left alone still comes from the row. The two
+    closed sets are rejected here rather than inside ``PosterOptions``: the route
+    answers 400 for a value a client invented, and a 500 is not one of the
+    documented answers.
+    """
+    base = settings.current().poster_options()
+    lang = (query.get("lang") or [""])[0].strip() or base.lang
+    source = (query.get("rs") or [""])[0].strip() or base.rating_source
+    if lang not in posters.LANGUAGES:
+        raise _PreviewQueryError("lang")
+    if source not in posters.RATING_SOURCES:
+        raise _PreviewQueryError("rs")
+    return PosterOptions(
+        lang=lang,
+        trend_tags=_query_flag(query, "trend", base.trend_tags),
+        quality_tags=_query_flag(query, "quality", base.quality_tags),
+        show_genre=_query_flag(query, "genre", base.show_genre),
+        show_rating=_query_flag(query, "rating", base.show_rating),
+        age_rating=_query_flag(query, "age", base.age_rating),
+        rating_source=source,
+    )
+
+
+def _image_content_type(upstream: str | None) -> str:
+    """The upstream image type, or btttr's default when the header is unusable.
+
+    Echoing an arbitrary ``Content-Type`` would put an upstream-controlled string
+    into a response header; only ``image/<token>`` is accepted, which is both the
+    real answer and impossible to use for splitting a response.
+    """
+    value = (upstream or "").strip().lower()
+    if _IMAGE_TYPE.fullmatch(value):
+        return value
+    return "image/webp"
+
+
+class PreviewCache:
+    """Bounded in-memory cache for proxied preview bytes.
+
+    Keyed by whatever names the image exactly - ``(imdb_id, options_hash)`` for
+    btttr, ``(item_id, revision)`` for Jellyfin - so a settings change cannot be
+    served from an entry an older configuration filled. Entries expire after
+    ``ttl`` seconds and the oldest insertion is dropped when ``max_entries`` is
+    reached: a preview is cheap to refetch, so plain FIFO is enough and recency
+    bookkeeping would only add state to get wrong.
+    """
+
+    def __init__(
+        self,
+        ttl: float = _PREVIEW_TTL,
+        max_entries: int = _PREVIEW_CACHE_SIZE,
+    ) -> None:
+        self._ttl = ttl
+        self._max = max_entries
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[Any, ...], tuple[float, str, bytes]] = {}
+
+    def get(self, key: tuple[Any, ...]) -> tuple[str, bytes] | None:
+        """``(content_type, body)`` while the entry is fresh, else ``None``."""
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            stored_at, content_type, body = entry
+            if time.monotonic() - stored_at >= self._ttl:
+                del self._entries[key]
+                return None
+            return content_type, body
+
+    def put(self, key: tuple[Any, ...], content_type: str, body: bytes) -> None:
+        if len(body) > _PREVIEW_MAX_BODY:
+            return
+        with self._lock:
+            if key in self._entries:
+                # A refresh re-inserts, which also moves the entry to the back
+                # of the queue: a body we just fetched is the last to evict.
+                del self._entries[key]
+            elif len(self._entries) >= self._max:
+                del self._entries[next(iter(self._entries))]
+            self._entries[key] = (time.monotonic(), content_type, body)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+# Process-wide: the console polls a handful of images, and the cache is what
+# keeps a settings preview from hitting btttr.cc on every keystroke.
+PREVIEW_CACHE = PreviewCache()
+
+
 def _connect_read_only(path: str) -> sqlite3.Connection:
     """Open an existing database for reading; never create a missing file."""
     quoted = quote(str(path), safe="/:")
@@ -447,6 +641,22 @@ def _is_within(path: Path, root: Path) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _request_target(raw: str) -> tuple[str, dict[str, list[str]]]:
+    """The ``(path, query)`` of a request target, never raising.
+
+    ``urlsplit`` is not total: a target starting with ``//`` is parsed as an
+    authority, and an unbalanced bracket there (``//[abc``) raises ``ValueError``.
+    The request line is attacker-controlled, so that must become the 404 a path we
+    do not serve deserves - not an exception that kills the handler thread and
+    drops the connection without an answer.
+    """
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return "", {}
+    return parts.path, parse_qs(parts.query)
 
 
 class GuiHandler(http.server.BaseHTTPRequestHandler):
@@ -516,7 +726,7 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             405,
             {"error": "method not allowed"},
             extra_headers={
-                "Allow": _allowed_methods(urlsplit(self.path).path),
+                "Allow": _allowed_methods(_request_target(self.path)[0]),
                 "Connection": "close",
             },
         )
@@ -548,9 +758,7 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             self._send(403, {"error": "healthcheck is loopback only"})
 
     def do_GET(self) -> None:
-        url = urlsplit(self.path)
-        query = parse_qs(url.query)
-        path = url.path
+        path, query = _request_target(self.path)
         if path == "/health":
             self._handle_health()
         elif not self._guard():
@@ -567,6 +775,8 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             self._handle_tokens_list()
         elif path == "/api/info":
             self._handle_info()
+        elif path.startswith("/api/preview/"):
+            self._handle_preview(path, query)
         elif path == "/api" or path.startswith("/api/"):
             self._send(404, {"error": "not found"})
         else:
@@ -763,6 +973,129 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             },
         )
 
+    def _send_preview(self, content_type: str, body: bytes) -> None:
+        """A proxied image: the upstream type, but never a cached one."""
+        self._send_bytes(
+            200,
+            body,
+            content_type,
+            {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    def _handle_preview(self, path: str, query: dict[str, list[str]]) -> None:
+        """Dispatch ``/api/preview/<kind>/<id>``; an unknown kind is a plain 404."""
+        if path.startswith(_POSTER_PREVIEW_PREFIX):
+            self._handle_poster_preview(
+                unquote(path[len(_POSTER_PREVIEW_PREFIX) :]), query
+            )
+        elif path.startswith(_JELLYFIN_PREVIEW_PREFIX):
+            self._handle_jellyfin_preview(
+                unquote(path[len(_JELLYFIN_PREVIEW_PREFIX) :])
+            )
+        else:
+            self._send(404, {"error": "not found"})
+
+    def _handle_poster_preview(self, imdb_id: str, query: dict[str, list[str]]) -> None:
+        """Proxy the btttr.cc poster for one id under the requested options.
+
+        Only ``btttr.cc`` is ever contacted: ``posters.poster_url`` writes the
+        host, and the id is shape-checked before it is encoded into the path. A
+        redirect is not followed - a 3xx is just a non-200 upstream - so the route
+        cannot be steered anywhere else.
+        """
+        if not _IMDB_ID.match(imdb_id):
+            self._send(400, {"error": "invalid imdb id"})
+            return
+        try:
+            opts = _preview_options(query)
+        except _PreviewQueryError as exc:
+            self._send(400, {"error": f"invalid query parameter: {exc.name}"})
+            return
+
+        key = ("poster", imdb_id, posters.options_hash(opts))
+        cached = PREVIEW_CACHE.get(key)
+        if cached is not None:
+            self._send_preview(*cached)
+            return
+
+        try:
+            response = PREVIEW_SESSION.get(
+                posters.poster_url(imdb_id, opts),
+                timeout=_PREVIEW_TIMEOUT,
+                allow_redirects=False,
+            )
+        except requests.exceptions.Timeout:
+            self._send(502, {"error": "poster service timed out"})
+            return
+        except requests.exceptions.RequestException:
+            self._send(502, {"error": "poster service unreachable"})
+            return
+
+        if response.status_code == 404:
+            self._send(404, {"error": "poster not found"})
+            return
+        if response.status_code != 200:
+            self._send(
+                502,
+                {"error": f"poster service returned HTTP {response.status_code}"},
+            )
+            return
+
+        content_type = _image_content_type(response.headers.get("Content-Type"))
+        PREVIEW_CACHE.put(key, content_type, response.content)
+        self._send_preview(content_type, response.content)
+
+    def _handle_jellyfin_preview(self, item_id: str) -> None:
+        """Proxy one Jellyfin cover with the stored key.
+
+        The URL is built from the configured base and a shape-checked id, so no
+        request can name another host and there is no URL parameter to abuse. The
+        cache key carries the settings revision, so saving a new address, key or
+        anything else drops every cover cached before it (the key itself is never
+        logged or returned).
+        """
+        if not _ITEM_ID.match(item_id):
+            self._send(400, {"error": "invalid item id"})
+            return
+        cfg = settings.current()
+        base = cfg.jellyfin_url.rstrip("/")
+        origin = _origin(base)
+        if origin is None or origin[0] not in ("http", "https"):
+            self._send(502, {"error": "Jellyfin is not configured"})
+            return
+
+        key = ("jellyfin", item_id, cfg.revision)
+        cached = PREVIEW_CACHE.get(key)
+        if cached is not None:
+            self._send_preview(*cached)
+            return
+
+        headers = {"Authorization": f'MediaBrowser Token="{cfg.jellyfin_api_key}"'}
+        try:
+            response = PREVIEW_SESSION.get(
+                f"{base}/Items/{item_id}/Images/Primary",
+                headers=headers,
+                timeout=_PREVIEW_TIMEOUT,
+                allow_redirects=False,
+            )
+        except requests.exceptions.Timeout:
+            self._send(502, {"error": "Jellyfin timed out"})
+            return
+        except requests.exceptions.RequestException:
+            self._send(502, {"error": "Jellyfin unreachable"})
+            return
+
+        if response.status_code == 404:
+            self._send(404, {"error": "cover not found"})
+            return
+        if response.status_code != 200:
+            self._send(502, {"error": f"Jellyfin returned HTTP {response.status_code}"})
+            return
+
+        content_type = _image_content_type(response.headers.get("Content-Type"))
+        PREVIEW_CACHE.put(key, content_type, response.content)
+        self._send_preview(content_type, response.content)
+
     def _mutation_guard(self) -> bool:
         """Host allowlist, then the CSRF header, then a same-origin check."""
         if not self._guard():
@@ -950,8 +1283,7 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         )
 
     def do_POST(self) -> None:
-        url = urlsplit(self.path)
-        path = url.path
+        path = _request_target(self.path)[0]
         if path == "/api/run":
             self._handle_run()
             return
@@ -969,13 +1301,13 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         self._method_not_allowed()
 
     def do_PATCH(self) -> None:
-        if urlsplit(self.path).path == "/api/settings":
+        if _request_target(self.path)[0] == "/api/settings":
             self._handle_settings_patch()
             return
         self._method_not_allowed()
 
     def do_DELETE(self) -> None:
-        token_id = _token_id(urlsplit(self.path).path)
+        token_id = _token_id(_request_target(self.path)[0])
         if token_id is not None:
             self._handle_token_revoke(token_id)
             return
