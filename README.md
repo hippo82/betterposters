@@ -78,7 +78,8 @@ Requires Python 3.13+ and `uv` (or `pip install requests python-dotenv`).
 
 In continuous mode (`RUN_INTERVAL_MINUTES > 0`) the container exposes a small
 HTTP API on port `API_PORT`. The API is **enabled only when `API_PORT` is set**
-(leave it empty to disable; note that the Docker healthcheck requires it).
+(leave it empty to disable; the GUI's `/health` keeps the container healthy
+without it).
 
 | Endpoint       | Auth                 | Purpose                                        |
 | -------------- | -------------------- | ---------------------------------------------- |
@@ -151,6 +152,63 @@ curl -X POST http://localhost:8080/refresh -H "X-API-Token: your-api-token"
 The refresh endpoint is intended to be exposed through your reverse proxy /
 Cloudflare; `/health` stays loopback-only for the Docker healthcheck.
 
+## Web GUI
+
+A local console served by the same process, on its own port, for looking at
+what the container is doing:
+
+- **Status** — the last run (counts by movie/series, duration, start time, next
+  scheduled run) and live progress while a run is in flight.
+- **Library** — the poster state table (name, type, IMDb id, last update,
+  state) with search and filters, and a per-row **Retry** button that
+  force-refreshes one item; a failed row expands to show its last error.
+- **Logs** — a tail of the process log with a level filter.
+- **Settings** — the effective configuration, **read-only** (secrets redacted).
+
+The GUI listens on `GUI_PORT`; the compose files already set it to `8081`:
+
+```env
+GUI_PORT=8081
+```
+
+Compose **always** runs the GUI: `docker-compose.yml` sets
+`GUI_PORT`/`GUI_BIND` in the service and publishes
+`127.0.0.1:${GUI_PORT:-8081}:8081`, so `GUI_PORT` there only chooses the host
+port. Setting it to an empty value does **not** disable the GUI under compose —
+to turn it off, delete the `GUI_PORT`/`GUI_BIND` environment lines and the
+`127.0.0.1:…:8081` port mapping from the compose file, and remove
+`GUI_PORT`/`GUI_BIND` from `.env` as well (compose loads `env_file: .env`, so a
+value left there re-enables the GUI once the environment lines are gone). Run
+directly (`python main.py`), an empty `GUI_PORT` does disable it.
+
+Open <http://127.0.0.1:8081>. **The GUI has no authentication**, so the compose
+files publish it on host loopback only — `127.0.0.1:8081:8081`, not
+`8081:8081`. Do not change that mapping to a public interface or route it
+through a reverse proxy; put the API behind one instead if you need remote
+access. `GUI_BIND` defaults to `127.0.0.1` outside Docker; the container sets it
+to `0.0.0.0` so the port mapping can reach it, and `GUI_ALLOWED_HOSTS` (default
+`localhost,127.0.0.1,[::1]`) rejects requests whose `Host` is not in that list.
+
+The GUI needs no API and no `API_PORT`; it serves its own `/health` on its port
+(loopback-only), and the image healthcheck tries `8080` and then `8081`, so a
+container running only the GUI is still healthy.
+
+Running the GUI without Docker needs a built SPA: `cd web && pnpm build`, then
+start the app with `GUI_DIST=web/dist`. The image copies `web/dist` to
+`gui_dist/`, which is the default when `GUI_DIST` is unset; with no built
+directory `/` answers 503 with the build command and `/api/*` still works.
+
+The GUI only runs in **continuous mode**: with `RUN_INTERVAL_MINUTES=0` the
+process does a single run and exits, so there is no long-lived process to serve
+it and the GUI does not start. The process logs a warning in that case.
+
+`name` and `type` in the library table are written from Jellyfin for the **whole
+library at the start of every run**, before any poster is fetched. A row
+therefore exists with its name and type even when that run's first fetch (or
+upload) for the item fails; the failure shows in the row's state and error
+detail instead. Only a run that aborts before that write — no library list, or
+no tag fetch — leaves the table as it was, and such a run skips pruning too.
+
 ## Project layout
 
 | File                            | Purpose                                            |
@@ -163,9 +221,12 @@ Cloudflare; `/health` stays loopback-only for the Docker healthcheck.
 | `app/btttr.py`                  | btttr.cc poster source (ETag)                     |
 | `app/db.py`                     | SQLite persistence                                |
 | `app/api.py`                    | Optional REST API (loaded when `API_PORT` is set) |
+| `app/gui.py`                    | Web GUI server (loaded when `GUI_PORT` is set)    |
+| `web/`                          | GUI sources (Vite + React); built into `gui_dist/` |
 | `Dockerfile`                    | Container image definition                         |
 | `docker-compose.yml`            | Run container (pulls public image from GHCR)       |
 | `docker-compose.inline.yml`     | Standalone compose with inline parameters          |
+| `healthcheck.py`                | Container healthcheck: `/health` on 8080 or 8081   |
 | `.github/workflows/docker.yml`  | Builds & pushes the image to GHCR on every push    |
 | `.github/workflows/tests.yml`   | Runs the test suite on push and pull request       |
 | `.env.example`                  | Template for `.env`                                |

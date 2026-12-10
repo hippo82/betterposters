@@ -17,3 +17,9 @@ __pycache__/
 # Build config kept out of the public repo
 uv.lock
 pyproject.toml
+
+# Web GUI build artefacts (rebuilt in the image)
+web/node_modules/
+web/dist/
+web/.pnpm-store/
+*.tsbuildinfo

@@ -8,7 +8,9 @@ outcome: the return code, the recordings, the SQLite rows and last_result.
 import logging
 from datetime import datetime, timezone
 
-from app import btttr, config, db, main
+import pytest
+
+from app import btttr, config, db, jellyfin, main
 
 from tests.support import fetch_all
 
@@ -244,7 +246,7 @@ def test_force_logs_error_when_upload_fails(run_env, db_path, caplog):
     assert fetch_all(
         db_path, "SELECT imdb_id, image_tag, source_etag FROM posters"
     ) == [("tt1", "t1", "e1")]
-    assert "force upload failed" in caplog.text
+    assert "Jellyfin upload failed" in caplog.text
 
 
 def test_upload_failure_on_changed_source_counts_as_error(run_env, db_path):
@@ -258,7 +260,9 @@ def test_upload_failure_on_changed_source_counts_as_error(run_env, db_path):
     assert main.run_once(False) == 1
 
     assert main.last_result["errors"] == 1
-    assert fetch_all(db_path, "SELECT item_id FROM posters") == []
+    # The row exists because every library item is upserted before processing.
+    assert fetch_all(db_path, "SELECT image_tag FROM posters") == [(None,)]
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [("upload failed",)]
 
 
 def test_missing_etag_keeps_previous_etag(run_env, db_path):
@@ -333,7 +337,10 @@ def test_shutdown_stops_processing_but_still_prunes(run_env, db_path):
     assert main.run_once(False) == 0
 
     assert env.calls["upload"] == []
-    assert fetch_all(db_path, "SELECT item_id FROM posters") == []
+    # The stale row is pruned; the live item keeps a metadata-only row.
+    assert fetch_all(db_path, "SELECT item_id, name, type, image_tag FROM posters") == [
+        ("m1", "Item", "Movie", None)
+    ]
 
 
 def test_last_result_reports_totals_and_next_run(run_env, db_path):
@@ -415,3 +422,186 @@ def test_run_once_clears_the_source_cache(run_env, monkeypatch):
     assert main.run_once(False) == 0
 
     assert len(cleared) == 1
+
+
+def test_failed_first_fetch_still_appears_in_the_table(run_env, db_path):
+    """A brand-new item whose very first fetch fails must still be listed.
+
+    Before the run the item has no row at all; the failure must be recorded on
+    the row the run creates, name/type included, so the GUI can show and retry
+    it without waiting for a successful download.
+    """
+    run_env(
+        items=[item("m1", imdb="tt1", name="M1")],
+        fresh_tags={"m1": "t1"},
+        posters=fixed("error"),
+    )
+
+    assert main.run_once(False) == 1
+
+    row = fetch_all(db_path, "SELECT name, type, last_error FROM posters")[0]
+    assert row[0] == "M1"
+    assert row[1] == "Movie"
+    assert row[2]
+
+
+def test_progress_ends_at_total(report_progress, run_env):
+    run_env(
+        items=[item("m1", imdb="tt1"), item("m2", imdb="tt2")],
+        fresh_tags={"m1": "t1", "m2": "t2"},
+        posters=fixed("changed", b"jpg", '"e1"'),
+    )
+
+    assert main.run_once(False) == 0
+
+    seen = report_progress.values
+    # A run starts in the checking phase with every item still to check...
+    assert seen[0]["running"] is True
+    assert seen[0]["phase"] == "checking"
+    assert seen[0]["total"] == 2
+    assert [p["processed"] for p in seen if p["phase"] == "checking"] == [0, 1, 2]
+    # ...restarts its counter when uploading begins, advancing per item...
+    uploading = [p for p in seen if p["phase"] == "uploading"]
+    assert uploading[0]["total"] == 2
+    assert uploading[0]["processed"] == 0
+    assert [p["processed"] for p in uploading] == [0, 1, 2]
+    # ...and ends not running, with every item accounted for.
+    assert seen[-1]["running"] is False
+    assert seen[-1]["phase"] is None
+    assert seen[-1]["processed"] == seen[-1]["total"] == 2
+
+
+def test_progress_is_reset_when_a_collaborator_raises(run_env, monkeypatch):
+    """An escaping exception must not leave the snapshot stuck at running."""
+    run_env(
+        items=[item("m1", imdb="tt1")],
+        fresh_tags={"m1": "t1"},
+        posters=fixed("changed", b"x", '"e1"'),
+    )
+
+    def explode(item_id, data):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(jellyfin, "upload_image", explode)
+
+    with pytest.raises(RuntimeError):
+        main.run_once(False)
+
+    assert main.progress["running"] is False
+    assert main.progress["phase"] is None
+
+
+@pytest.mark.parametrize(
+    ("status", "db_tag", "db_etag", "current_tag", "posters", "expected"),
+    [
+        ("changed", None, None, "t1", None, "updated"),
+        ("unchanged", "t1", '"e1"', "t1", None, "skipped"),
+        (
+            "unchanged",
+            "t1",
+            '"e1"',
+            "t9",
+            fixed("changed", b"restored", '"e2"'),
+            "updated",
+        ),
+        ("error", None, None, "t1", None, "error"),
+    ],
+    ids=["new", "unchanged-same-tag", "unchanged-tag-changed", "source-error"],
+)
+def test_update_item_returns_the_same_outcomes_as_run_once(
+    run_env, db_path, status, db_tag, db_etag, current_tag, posters, expected
+):
+    """update_item classifies one item exactly as the old inline loop did."""
+    env = run_env(posters=posters)
+    assert config.DB_PATH == db_path
+    conn = db.init_db()
+    try:
+        record = item("m1", imdb="tt1", name="M1")
+        db.upsert_items(conn, [record])
+        outcome = main.update_item(
+            conn,
+            record,
+            "tt1",
+            db_tag,
+            db_etag,
+            status,
+            b"jpg" if status == "changed" else None,
+            '"e2"',
+            current_tag,
+        )
+    finally:
+        conn.close()
+
+    assert outcome == expected
+
+    if expected == "updated":
+        assert env.calls["upload"] == [
+            ("m1", b"jpg" if status == "changed" else b"restored")
+        ]
+        assert fetch_all(db_path, "SELECT image_tag FROM posters") == [(current_tag,)]
+        assert fetch_all(db_path, "SELECT last_error FROM posters") == [(None,)]
+    elif expected == "skipped":
+        assert env.calls["upload"] == []
+        assert fetch_all(db_path, "SELECT image_tag, last_error FROM posters") == [
+            (None, None)
+        ]
+    else:
+        assert env.calls["upload"] == []
+        assert fetch_all(db_path, "SELECT last_error FROM posters") == [
+            ("btttr.cc source returned an error",)
+        ]
+
+    if status == "unchanged" and db_tag != current_tag:
+        # the restore branch refetches the current source version unconditionally
+        assert env.calls["fetch"] == [("tt1", None)]
+
+
+@pytest.mark.parametrize(
+    ("force", "status", "posters", "expected_etag"),
+    [
+        (True, "changed", None, '"e2"'),
+        (False, "unchanged", fixed("changed", b"restored", '"e2"'), '"e1"'),
+        (False, "changed", None, '"e2"'),
+    ],
+    ids=["force", "restore", "changed"],
+)
+def test_success_clears_a_previous_error(
+    run_env, db_path, force, status, posters, expected_etag
+):
+    """Every successful update path must clear the GUI's error state.
+
+    save_poster only clears last_error/error_at when name/type are supplied,
+    so all three success call sites pass them.
+    """
+    seed(db_path, "m1", "tt1", "old", '"e1"')
+    conn = db.init_db()
+    db.mark_error(conn, "m1", "boom")
+    conn.close()
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [("boom",)]
+
+    env = run_env(posters=posters)
+    conn = db.init_db()
+    try:
+        record = item("m1", imdb="tt1", name="M1")
+        outcome = main.update_item(
+            conn,
+            record,
+            "tt1",
+            "t1",
+            '"e1"',
+            status,
+            b"jpg",
+            '"e2"',
+            "t9",
+            force=force,
+        )
+    finally:
+        conn.close()
+
+    assert outcome == "updated"
+    assert env.calls["upload"] == [
+        ("m1", b"restored" if status == "unchanged" else b"jpg")
+    ]
+    assert fetch_all(
+        db_path, "SELECT last_error, error_at, image_tag, source_etag FROM posters"
+    ) == [(None, None, "t9", expected_etag)]

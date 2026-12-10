@@ -25,6 +25,11 @@ _CONFIG_ENV_VARS = (
     "API_STATUS_RATE_LIMIT",
     "AUTH_FAIL_LIMIT",
     "AUTH_LOCKOUT_MINUTES",
+    "GUI_PORT",
+    "GUI_BIND",
+    "GUI_DIST",
+    "GUI_DEV_ORIGIN",
+    "GUI_ALLOWED_HOSTS",
 )
 
 
@@ -75,3 +80,9 @@ def test_server_url_trailing_slash_stripped(monkeypatch, tmp_path):
 def test_empty_numeric_env_falls_back_to_int_defaults(monkeypatch, tmp_path):
     c = _reload(monkeypatch, tmp_path, RUN_INTERVAL_MINUTES="", CHECK_WORKERS="")
     assert (c.RUN_INTERVAL_MINUTES, c.CHECK_WORKERS) == (0, 10)
+
+
+def test_gui_bind_defaults_to_loopback(monkeypatch, tmp_path):
+    # no auth and a client-controlled Host header: a LAN-reachable default
+    # would be readable with `curl -H 'Host: localhost'`.
+    assert _reload(monkeypatch, tmp_path).GUI_BIND == "127.0.0.1"

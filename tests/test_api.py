@@ -14,7 +14,7 @@ import time
 import pytest
 import requests
 
-from app import api, config
+from app import api, config, logbuf
 
 TOKEN = "secret"  # api_state pins config.API_TOKEN to this value
 AUTH = {"X-API-Token": TOKEN}
@@ -29,6 +29,8 @@ class FakeDeps:
             "updated_movies": 1,
             "updated_series": 2,
         }
+        # Mirrors api.ApiDeps: the routes read the snapshot, not the live dict.
+        self.result_snapshot = lambda: dict(self.last_result)
         self.start_time = time.monotonic()
         self.sync_lock = threading.Lock()
         self.calls = []
@@ -95,6 +97,31 @@ def test_health_from_loopback(client, server, api_log_calls, api_logged):
     # wait makes the absence check fail if the handler logs after responding.
     assert api_logged.wait(0.2) is False, f"health request was logged: {api_log_calls}"
     assert api_log_calls == []
+
+
+def test_access_lines_stay_out_of_the_gui_log(client, server):
+    """Access lines must reach the container log, not the GUI's ring.
+
+    ``logbuf.install`` tees ``sys.stderr`` and files every line from it as
+    ERROR, so a handler that writes its access log through the module-level
+    ``sys.stderr`` turns each ``/status`` poll into a false ``ERROR`` entry.
+    """
+    base_url, _ = server
+    buffer = logbuf.LogBuffer()
+    handle = logbuf.install(buffer)
+    try:
+        response = client.get(f"{base_url}/status", headers=AUTH, timeout=5)
+    finally:
+        handle.remove()
+
+    assert response.status_code == 200
+    assert response.json()["updated"] == 3
+    entries = buffer.since(after_id=0, limit=buffer.maxlen).entries
+    assert [
+        entry
+        for entry in entries
+        if entry["level"] == "ERROR" and "api " in entry["message"]
+    ] == []
 
 
 def test_health_rejected_for_non_loopback():
@@ -330,6 +357,41 @@ def test_api_logging_records_exact_request(
     # wait for the post-response _log_stats call, then assert its exact shape
     assert api_logged.wait(2) is True, "request was not recorded"
     assert api_log_calls == [expected]
+
+
+def test_status_answers_from_the_snapshot_while_the_live_dict_is_unsafe(client, server):
+    """A run thread rewriting last_result cannot corrupt a status response."""
+    base_url, deps = server
+    deps.result_snapshot = lambda: {"updated": 42, "errors": 0}
+    # An unserialisable value stands in for a dict being mutated mid-iteration:
+    # serialising last_result would answer 500 instead of 200.
+    deps.last_result.clear()
+    deps.last_result["boom"] = object()
+
+    status = client.get(f"{base_url}/status", headers=AUTH, timeout=5)
+    metrics = client.get(f"{base_url}/metrics", headers=AUTH, timeout=5)
+
+    assert status.status_code == 200
+    assert status.json() == {"updated": 42, "errors": 0}
+    assert metrics.status_code == 200
+    assert "betterposters_updated 42\n" in metrics.text
+
+
+def test_api_deps_defaults_to_a_snapshot_and_keeps_last_result():
+    live = {"updated": 1}
+
+    deps = api.ApiDeps(
+        run_once=lambda force, reason: 0,
+        sync_lock=threading.Lock(),
+        last_result=live,
+        start_time=time.monotonic(),
+    )
+
+    assert deps.last_result is live
+    snapshot = deps.result_snapshot()
+    assert snapshot == live
+    snapshot["updated"] = 2
+    assert live["updated"] == 1
 
 
 def test_metrics_content_type_and_labels(client, server):
