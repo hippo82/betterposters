@@ -188,7 +188,9 @@ export function App() {
                 className="p-4 md:p-6"
               >
                 <h1 className="text-[15px] font-semibold">{entry.label}</h1>
-                {selected && entry.id === "dashboard" && <Dashboard />}
+                {selected && entry.id === "dashboard" && (
+                  <Dashboard onOpenSettings={() => selectTab("settings")} />
+                )}
                 {selected && entry.id === "library" && <Library />}
                 {selected && entry.id === "logs" && <Logs />}
                 {selected && entry.id === "backups" && <Backups />}

@@ -45,6 +45,14 @@ export interface RunSummary {
   uptime_seconds: number | null;
 }
 
+/** The summary `GET /api/status` publishes for the last run. */
+export interface LastResult extends RunSummary {
+  /** Why a run that could never start did not start; `null` after a run that
+   * did its work. A run stopped this early reports zero item errors, so this
+   * field is the only place the reason survives it. */
+  error_reason: string | null;
+}
+
 export interface Progress {
   running: boolean;
   phase: "checking" | "uploading" | "retrying" | null;
@@ -55,7 +63,7 @@ export interface Progress {
 }
 
 export interface StatusResponse {
-  last_result: Partial<RunSummary>;
+  last_result: Partial<LastResult>;
   progress: Partial<Progress>;
   gui_version: string;
   uptime_seconds: number;

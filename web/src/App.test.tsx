@@ -59,7 +59,7 @@ const SETTINGS_PAYLOAD = {
   revision: 0,
 };
 
-function stubFetch() {
+function stubFetch(statusPayload: unknown = STATUS_PAYLOAD) {
   vi.stubGlobal(
     "fetch",
     vi.fn(
@@ -76,7 +76,7 @@ function stubFetch() {
               ? []
               : String(input).startsWith("/api/info")
               ? INFO_PAYLOAD
-              : STATUS_PAYLOAD,
+              : statusPayload,
           ),
           {
             status: 200,
@@ -174,5 +174,31 @@ describe("App", () => {
 
     expect(await screen.findByText("Connected")).toBeVisible();
     expect(screen.getByRole("status")).toHaveTextContent("Connected");
+  });
+
+  it("opens Settings from the run that could not start", async () => {
+    const user = userEvent.setup();
+    stubFetch({
+      ...STATUS_PAYLOAD,
+      last_result: {
+        updated: 0,
+        skipped: 0,
+        errors: 0,
+        error_reason: "Jellyfin is not configured",
+        last_run: "2026-12-10T09:30:00+00:00",
+      },
+    });
+    renderApp();
+
+    await user.click(
+      await screen.findByRole("button", { name: "Open Settings" }),
+    );
+
+    expect(screen.getByRole("tab", { name: "Settings" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByRole("heading", { name: "Settings" })).toBeVisible();
+    expect(screen.getByRole("tabpanel")).toHaveAccessibleName("Settings");
   });
 });

@@ -77,13 +77,13 @@ function runningStatus(): StatusResponse {
   };
 }
 
-function renderDashboard() {
+function renderDashboard(onOpenSettings: () => void = vi.fn()) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: Infinity } },
   });
   return render(
     <QueryClientProvider client={client}>
-      <Dashboard />
+      <Dashboard onOpenSettings={onOpenSettings} />
     </QueryClientProvider>,
   );
 }
@@ -389,5 +389,61 @@ describe("Dashboard", () => {
     expect(await screen.findByTestId("last-run-summary")).toHaveTextContent(
       "No run yet.",
     );
+  });
+
+  it("explains a run that never started and links to Settings", async () => {
+    const user = userEvent.setup();
+    const openSettings = vi.fn();
+    useStatus({
+      last_result: {
+        updated: 0,
+        skipped: 0,
+        errors: 0,
+        error_reason: "Jellyfin is not configured",
+        last_run: "2026-12-10T09:30:00+00:00",
+      },
+      progress: {},
+      gui_version: "dev",
+      uptime_seconds: 1,
+    });
+    renderDashboard(openSettings);
+
+    const line = await screen.findByTestId("last-run-error");
+    expect(line).toHaveTextContent(
+      "The last run could not start — Jellyfin is not configured. Open Settings to connect it.",
+    );
+    expect(screen.queryByTestId("last-run-summary")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Open Settings" }));
+    expect(openSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("names an unreachable library instead of reporting a no-op run", async () => {
+    useStatus({
+      last_result: {
+        updated: 0,
+        skipped: 0,
+        errors: 0,
+        error_reason: "Jellyfin library unreachable",
+        last_run: "2026-12-10T09:30:00+00:00",
+      },
+      progress: {},
+      gui_version: "dev",
+      uptime_seconds: 1,
+    });
+    renderDashboard();
+
+    const line = await screen.findByTestId("last-run-error");
+    expect(line).toHaveTextContent(
+      "The last run could not start — Jellyfin library unreachable.",
+    );
+    expect(screen.queryByTestId("last-run-summary")).not.toBeInTheDocument();
+  });
+
+  it("keeps the count-derived sentence when the last run did its work", async () => {
+    renderDashboard();
+
+    expect(await screen.findByTestId("last-run-summary")).toBeVisible();
+    expect(screen.queryByTestId("last-run-error")).not.toBeInTheDocument();
   });
 });

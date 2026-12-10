@@ -12,6 +12,10 @@ const RUN_TIMEOUT_MS = 10_000;
 
 const MISSING = "—";
 
+// The server's `last_result.error_reason` value for a run with no Jellyfin URL
+// or key stored; that case gets the one sentence that says what to do.
+const UNCONFIGURED_REASON = "Jellyfin is not configured";
+
 type Notice = { tone: "success" | "info" | "error"; text: string };
 
 const NOTICE_COLOUR: Record<Notice["tone"], string> = {
@@ -86,9 +90,9 @@ function plural(count: number, noun: string): string {
 }
 
 /**
- * One sentence for what the last run actually did. `last_result` carries no
- * reason field, so it is derived from the counts: 0 / 0 / 0 is a run that found
- * nothing to change, not a broken one.
+ * One sentence for what the last run actually did. The counts are read only
+ * after `error_reason` is ruled out, because a run stopped before the item loop
+ * reports 0 / 0 / 0: nothing failed, and the reason says why it never started.
  */
 function describeLastRun(
   last: Partial<StatusResponse["last_result"]>,
@@ -115,6 +119,39 @@ function describeLastRun(
   return "The last run finished with nothing to do.";
 }
 
+/**
+ * The line a run that never started gets instead of the count-derived
+ * sentence. "Open Settings" is the phrase in the sentence, so the line reads as
+ * one instruction; for the unconfigured case the copy is exactly what the run
+ * needs the operator to do.
+ */
+function LastRunProblem({
+  reason,
+  onOpenSettings,
+}: {
+  reason: string;
+  onOpenSettings: () => void;
+}) {
+  return (
+    <p
+      data-testid="last-run-error"
+      className="mt-2 text-[12px] text-warn"
+    >
+      The last run could not start — {reason}.{" "}
+      <button
+        type="button"
+        onClick={onOpenSettings}
+        className="rounded-panel font-medium underline decoration-dotted underline-offset-2 transition-colors duration-150 ease-out hover:text-ink"
+      >
+        Open Settings
+      </button>{" "}
+      {reason === UNCONFIGURED_REASON
+        ? "to connect it."
+        : "to check the connection."}
+    </p>
+  );
+}
+
 function Fact({
   label,
   value,
@@ -134,7 +171,11 @@ function Fact({
   );
 }
 
-export function Dashboard() {
+export function Dashboard({
+  onOpenSettings,
+}: {
+  onOpenSettings: () => void;
+}) {
   const queryClient = useQueryClient();
   const [pollMs, setPollMs] = useState(IDLE_POLL_MS);
   const [force, setForce] = useState(false);
@@ -291,12 +332,21 @@ export function Dashboard() {
                   series={last.errors_series}
                 />
               </div>
-              <p
-                data-testid="last-run-summary"
-                className="mt-2 text-[12px] text-muted"
-              >
-                {describeLastRun(last)}
-              </p>
+              {last.error_reason
+                ? (
+                  <LastRunProblem
+                    reason={last.error_reason}
+                    onOpenSettings={onOpenSettings}
+                  />
+                )
+                : (
+                  <p
+                    data-testid="last-run-summary"
+                    className="mt-2 text-[12px] text-muted"
+                  >
+                    {describeLastRun(last)}
+                  </p>
+                )}
               <dl className="mt-4 grid gap-x-8 gap-y-2 text-[12px] sm:grid-cols-2 lg:grid-cols-4">
                 <Fact
                   label="Last run"
