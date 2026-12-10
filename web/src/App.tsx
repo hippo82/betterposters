@@ -104,7 +104,6 @@ export function App() {
         >
           <div
             role="tablist"
-            aria-orientation="vertical"
             onKeyDown={onTabKeyDown}
             className="flex gap-1 md:flex-col"
           >

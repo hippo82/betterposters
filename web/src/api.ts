@@ -168,11 +168,14 @@ async function request<T>(
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
-export function getStatus(): Promise<StatusResponse> {
-  return request<StatusResponse>("/api/status");
+export function getStatus(signal?: AbortSignal): Promise<StatusResponse> {
+  return request<StatusResponse>("/api/status", { signal });
 }
 
-export function getItems(query: ItemsQuery = {}): Promise<ItemsResponse> {
+export function getItems(
+  query: ItemsQuery = {},
+  signal?: AbortSignal,
+): Promise<ItemsResponse> {
   const params = new URLSearchParams();
   if (query.offset !== undefined) params.set("offset", String(query.offset));
   if (query.limit !== undefined) params.set("limit", String(query.limit));
@@ -180,32 +183,44 @@ export function getItems(query: ItemsQuery = {}): Promise<ItemsResponse> {
   if (query.type) params.set("type", query.type);
   if (query.state) params.set("state", query.state);
   const suffix = params.toString();
-  return request<ItemsResponse>(`/api/items${suffix ? `?${suffix}` : ""}`);
+  return request<ItemsResponse>(`/api/items${suffix ? `?${suffix}` : ""}`, {
+    signal,
+  });
 }
 
-export function getLogs(query: LogsQuery = {}): Promise<LogsResponse> {
+export function getLogs(
+  query: LogsQuery = {},
+  signal?: AbortSignal,
+): Promise<LogsResponse> {
   const params = new URLSearchParams();
   if (query.after !== undefined) params.set("after", String(query.after));
   if (query.level) params.set("level", query.level);
   const suffix = params.toString();
-  return request<LogsResponse>(`/api/logs${suffix ? `?${suffix}` : ""}`);
+  return request<LogsResponse>(`/api/logs${suffix ? `?${suffix}` : ""}`, {
+    signal,
+  });
 }
 
-export function getSettings(): Promise<Settings> {
-  return request<Settings>("/api/settings");
+export function getSettings(signal?: AbortSignal): Promise<Settings> {
+  return request<Settings>("/api/settings", { signal });
 }
 
-export function run(force = false): Promise<RunResponse> {
+export function run(force = false, signal?: AbortSignal): Promise<RunResponse> {
   return request<RunResponse>("/api/run", {
     method: "POST",
     body: { force },
     headers: MUTATION_HEADERS,
+    signal,
   });
 }
 
-export function retryItem(id: string): Promise<RunResponse> {
+export function retryItem(
+  id: string,
+  signal?: AbortSignal,
+): Promise<RunResponse> {
   return request<RunResponse>(`/api/items/${encodeURIComponent(id)}/refresh`, {
     method: "POST",
     headers: MUTATION_HEADERS,
+    signal,
   });
 }

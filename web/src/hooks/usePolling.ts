@@ -34,7 +34,7 @@ function useDocumentVisible(): boolean {
  * own `queryKey`, otherwise two different queries share one cache entry.
  */
 export function usePolling<T>(
-  fetchFn: () => Promise<T>,
+  fetchFn: (signal?: AbortSignal) => Promise<T>,
   intervalMs: number,
   enabled = true,
   queryKey: QueryKey = [fetchFn.name || "poll"],
@@ -44,7 +44,7 @@ export function usePolling<T>(
 
   return useQuery<T, Error>({
     queryKey,
-    queryFn: fetchFn,
+    queryFn: ({ signal }) => fetchFn(signal),
     enabled: active,
     refetchInterval: active ? intervalMs : false,
     refetchIntervalInBackground: false,

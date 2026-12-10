@@ -9,7 +9,7 @@ function Probe({
   intervalMs,
   enabled = true,
 }: {
-  fetcher: () => Promise<number>;
+  fetcher: (signal?: AbortSignal) => Promise<number>;
   intervalMs: number;
   enabled?: boolean;
 }) {
@@ -90,5 +90,21 @@ describe("usePolling", () => {
     setVisibility("visible");
     await advance(0);
     expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it("hands the query's abort signal to the fetcher", async () => {
+    vi.useFakeTimers();
+    const seen: (AbortSignal | undefined)[] = [];
+    const fetcher = vi.fn(async (signal?: AbortSignal) => {
+      seen.push(signal);
+      return 1;
+    });
+    renderProbe({ fetcher, intervalMs: 1000 });
+
+    await advance(0);
+    await advance(1000);
+
+    expect(seen[0]).toBeInstanceOf(AbortSignal);
+    expect(seen[1]).toBeInstanceOf(AbortSignal);
   });
 });
