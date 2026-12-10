@@ -34,7 +34,7 @@ const SECONDARY =
 
 const STATE_LABELS: Record<StateFilter, string> = {
   all: "Any state",
-  ok: "OK (no error)",
+  ok: "No error",
   error: "Error",
 };
 
@@ -98,6 +98,19 @@ function relativeTime(value: string | null | undefined): {
     }),
     full,
   };
+}
+
+/** IMDb ids that appear on more than one row *of the current page*. */
+function repeatedImdbIds(items: PosterItem[]): Set<string> {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const item of items) {
+    const id = item.imdb_id;
+    if (!id) continue;
+    if (seen.has(id)) repeated.add(id);
+    else seen.add(id);
+  }
+  return repeated;
 }
 
 function describeRetryError(error: Error): string {
@@ -288,6 +301,8 @@ export function Library() {
 
   const hasFilters = query !== "" || type !== "" || state !== "all";
 
+  const repeatedImdb = repeatedImdbIds(data?.items ?? []);
+
   function resetPaging() {
     setOffset(0);
     setExpandedId(null);
@@ -330,7 +345,21 @@ export function Library() {
       header: "IMDb",
       className: "whitespace-nowrap",
       cell: (item) => (
-        <span className="font-mono text-[12px]">{item.imdb_id ?? MISSING}</span>
+        <span className="flex items-center gap-1.5">
+          <span className="font-mono text-[12px]">
+            {item.imdb_id ?? MISSING}
+          </span>
+          {item.imdb_id && repeatedImdb.has(item.imdb_id)
+            ? (
+              <span
+                className="rounded-panel border border-line px-1.5 py-0.5 text-[11px] text-muted"
+                title="Another item on this page has the same IMDb id"
+              >
+                same IMDb
+              </span>
+            )
+            : null}
+        </span>
       ),
     },
     {

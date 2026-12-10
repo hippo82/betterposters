@@ -1,5 +1,10 @@
 import { type KeyboardEvent, useRef, useState } from "react";
-import { Activity, Clapperboard, Database, ScrollText } from "lucide-react";
+import {
+  Clapperboard,
+  LayoutDashboard,
+  LibraryBig,
+  ScrollText,
+} from "lucide-react";
 import { getStatus } from "./api";
 import { usePolling } from "./hooks/usePolling";
 import { Dashboard } from "./views/Dashboard";
@@ -12,12 +17,12 @@ const TABS = [
   {
     id: "dashboard",
     label: "Dashboard",
-    icon: Activity,
+    icon: LayoutDashboard,
   },
   {
     id: "library",
     label: "Library",
-    icon: Database,
+    icon: LibraryBig,
   },
   {
     id: "logs",
@@ -131,7 +136,8 @@ export function App() {
                 >
                   <Icon
                     aria-hidden="true"
-                    className={`size-3.5 ${selected ? "text-accent" : ""}`}
+                    size={16}
+                    className={`shrink-0 ${selected ? "text-accent" : ""}`}
                   />
                   {entry.label}
                 </button>

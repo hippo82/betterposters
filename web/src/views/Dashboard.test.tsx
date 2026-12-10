@@ -166,7 +166,9 @@ describe("Dashboard", () => {
 
     await user.click(await screen.findByRole("button", { name: "Refresh" }));
 
-    await waitFor(() => expect(run).toHaveBeenCalledWith(false, expect.anything()));
+    await waitFor(() =>
+      expect(run).toHaveBeenCalledWith(false, expect.anything())
+    );
     const signal = vi.mocked(run).mock.calls[0]?.[1];
     expect(signal).toBeDefined();
     expect((signal as AbortSignal).aborted).toBe(false);
@@ -186,7 +188,9 @@ describe("Dashboard", () => {
     expect(forceButton).toBeEnabled();
 
     await user.click(forceButton);
-    await waitFor(() => expect(run).toHaveBeenCalledWith(true, expect.anything()));
+    await waitFor(() =>
+      expect(run).toHaveBeenCalledWith(true, expect.anything())
+    );
   });
 
   it("disables both run buttons while a run is in progress", async () => {
@@ -323,5 +327,64 @@ describe("Dashboard", () => {
     ).toBeVisible();
     expect(screen.getByText(/database unavailable/)).toBeVisible();
   });
-});
 
+  it("says how many posters the last run updated", async () => {
+    renderDashboard();
+
+    expect(await screen.findByTestId("last-run-summary")).toHaveTextContent(
+      "12 posters updated in the last run.",
+    );
+  });
+
+  it("reads a no-op run as nothing to change, not as a broken run", async () => {
+    useStatus({
+      last_result: {
+        updated: 0,
+        skipped: 193,
+        errors: 0,
+        last_run: "2026-12-10T09:30:00+00:00",
+      },
+      progress: {},
+      gui_version: "dev",
+      uptime_seconds: 1,
+    });
+    renderDashboard();
+
+    expect(await screen.findByTestId("last-run-summary")).toHaveTextContent(
+      "The last run changed nothing — all 193 items already matched the source.",
+    );
+  });
+
+  it("points at the log when every item in the last run failed", async () => {
+    useStatus({
+      last_result: {
+        updated: 0,
+        skipped: 0,
+        errors: 3,
+        last_run: "2026-12-10T09:30:00+00:00",
+      },
+      progress: {},
+      gui_version: "dev",
+      uptime_seconds: 1,
+    });
+    renderDashboard();
+
+    expect(await screen.findByTestId("last-run-summary")).toHaveTextContent(
+      "The last run failed for 3 items; see the log.",
+    );
+  });
+
+  it("says no run has happened yet before the first one", async () => {
+    useStatus({
+      last_result: {},
+      progress: {},
+      gui_version: "dev",
+      uptime_seconds: 1,
+    });
+    renderDashboard();
+
+    expect(await screen.findByTestId("last-run-summary")).toHaveTextContent(
+      "No run yet.",
+    );
+  });
+});

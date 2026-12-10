@@ -164,7 +164,7 @@ describe("Library", () => {
     renderLibrary();
 
     await screen.findByRole("row", { name: /Alien/ });
-    expect(screen.getByRole("option", { name: "OK (no error)" }))
+    expect(screen.getByRole("option", { name: "No error" }))
       .toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Next" }));
     await waitFor(() => expect(lastQuery()).toMatchObject({ offset: 50 }));
@@ -452,6 +452,62 @@ describe("Library", () => {
       resolve({ status: "retry started" });
     });
     expect(alienRetry).toHaveTextContent("Retrying…");
+  });
+
+  it("marks rows that share an IMDb id on the page and leaves unique rows alone", async () => {
+    vi.mocked(getItems).mockResolvedValue(
+      page({
+        items: [
+          {
+            item_id: "dup-a",
+            imdb_id: "tt30030476",
+            image_tag: "tag-a",
+            source_etag: '"e1"',
+            updated_at: new Date(NOW - 3.5 * 3_600_000).toISOString(),
+            name: "Babygirl",
+            type: "Movie",
+            last_error: null,
+            error_at: null,
+          },
+          {
+            item_id: "dup-b",
+            imdb_id: "tt30030476",
+            image_tag: null,
+            source_etag: null,
+            updated_at: null,
+            name: "Babygirl Remaster",
+            type: "Movie",
+            last_error: null,
+            error_at: null,
+          },
+          {
+            item_id: "solo",
+            imdb_id: "tt11280740",
+            image_tag: "tag-c",
+            source_etag: '"e3"',
+            updated_at: new Date(NOW - 3_600_000).toISOString(),
+            name: "Severance",
+            type: "Series",
+            last_error: null,
+            error_at: null,
+          },
+        ],
+      }),
+    );
+    renderLibrary();
+
+    const first = await screen.findByRole("row", { name: /dup-a/ });
+    const second = screen.getByRole("row", { name: /dup-b/ });
+    const unique = screen.getByRole("row", { name: /solo/ });
+
+    expect(screen.getAllByText("same IMDb")).toHaveLength(2);
+    expect(within(first).getByText("same IMDb")).toBeVisible();
+    expect(within(second).getByText("same IMDb")).toBeVisible();
+    expect(within(unique).queryByText("same IMDb")).not.toBeInTheDocument();
+    expect(within(first).getByText("same IMDb")).toHaveAttribute(
+      "title",
+      "Another item on this page has the same IMDb id",
+    );
   });
 
   it("renders an empty state instead of a bare table header", async () => {

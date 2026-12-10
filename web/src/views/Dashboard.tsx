@@ -33,7 +33,7 @@ const RUN_REASONS: Record<string, string> = {
 const BUTTON =
   "inline-flex min-h-8 items-center rounded-panel border px-2.5 text-[12px] transition-colors duration-150 ease-out active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50";
 const PRIMARY =
-  `${BUTTON} border-accent/70 bg-accent/10 text-ink hover:bg-accent/20`;
+  `${BUTTON} border-accent-strong bg-accent-strong font-medium text-white hover:bg-accent-strong-hover`;
 const SECONDARY =
   `${BUTTON} border-line bg-surface text-ink hover:border-accent`;
 
@@ -79,6 +79,40 @@ function describeRunError(error: Error): string {
     } seconds. Check the GUI log and try again.`;
   }
   return error.message || "Could not start the run.";
+}
+
+function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+/**
+ * One sentence for what the last run actually did. `last_result` carries no
+ * reason field, so it is derived from the counts: 0 / 0 / 0 is a run that found
+ * nothing to change, not a broken one.
+ */
+function describeLastRun(
+  last: Partial<StatusResponse["last_result"]>,
+): string {
+  const hasRun = last.updated != null || last.skipped != null ||
+    last.errors != null || Boolean(last.last_run);
+  if (!hasRun) return "No run yet.";
+
+  const updated = last.updated ?? 0;
+  const errors = last.errors ?? 0;
+  const skipped = last.skipped ?? 0;
+
+  if (updated > 0) {
+    return `${plural(updated, "poster")} updated in the last run.`;
+  }
+  if (errors > 0) {
+    return `The last run failed for ${plural(errors, "item")}; see the log.`;
+  }
+  if (skipped > 0) {
+    return `The last run changed nothing — all ${
+      plural(skipped, "item")
+    } already matched the source.`;
+  }
+  return "The last run finished with nothing to do.";
 }
 
 function Fact({
@@ -257,6 +291,12 @@ export function Dashboard() {
                   series={last.errors_series}
                 />
               </div>
+              <p
+                data-testid="last-run-summary"
+                className="mt-2 text-[12px] text-muted"
+              >
+                {describeLastRun(last)}
+              </p>
               <dl className="mt-4 grid gap-x-8 gap-y-2 text-[12px] sm:grid-cols-2 lg:grid-cols-4">
                 <Fact
                   label="Last run"

@@ -7,6 +7,10 @@
   --text: #e6e6e9;
   --muted: #8b8b94;
   --accent: #3b82f6;
+  /* Filled accent surfaces carry white text; on --accent itself that measures
+     3.7:1, under the 4.5:1 AA floor, so the fill is mixed down from it. */
+  --accent-strong: color-mix(in srgb, var(--accent) 82%, #000);
+  --accent-strong-hover: color-mix(in srgb, var(--accent) 72%, #000);
   --ok: #22c55e;
   --warn: #f59e0b;
   --danger: #ef4444;
@@ -25,6 +29,8 @@
   --color-ink: var(--text);
   --color-muted: var(--muted);
   --color-accent: var(--accent);
+  --color-accent-strong: var(--accent-strong);
+  --color-accent-strong-hover: var(--accent-strong-hover);
   --color-ok: var(--ok);
   --color-warn: var(--warn);
   --color-danger: var(--danger);
