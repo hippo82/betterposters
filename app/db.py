@@ -460,22 +460,43 @@ def log_api_request(endpoint, method, status):
         pass
 
 
-def save_poster(conn, item_id, imdb_id, image_tag, source_etag, name=None, type=None):
+def save_poster(
+    conn,
+    item_id,
+    imdb_id,
+    image_tag,
+    source_etag,
+    name=None,
+    type=None,
+    options_hash=None,
+):
+    """Record an uploaded poster and the option set it was generated with.
+
+    ``options_hash`` is what makes an option change reach Jellyfin: the next run
+    compares it with the current one and refetches when they differ. A caller
+    that does not know the hash (a forced retry of an old row, a test seeding
+    state) passes ``None``, which keeps whatever the row already carries rather
+    than erasing it.
+    """
     conn.execute(
         """
-        INSERT INTO posters (item_id, imdb_id, image_tag, source_etag, updated_at, name, type)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO posters (
+            item_id, imdb_id, image_tag, source_etag, updated_at, name, type,
+            options_hash
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(item_id) DO UPDATE SET
-            imdb_id     = excluded.imdb_id,
-            image_tag   = excluded.image_tag,
-            source_etag = excluded.source_etag,
-            updated_at  = excluded.updated_at,
-            name        = COALESCE(excluded.name, posters.name),
-            type        = COALESCE(excluded.type, posters.type),
-            last_error  = CASE WHEN excluded.name IS NOT NULL OR excluded.type IS NOT NULL
-                               THEN NULL ELSE posters.last_error END,
-            error_at    = CASE WHEN excluded.name IS NOT NULL OR excluded.type IS NOT NULL
-                               THEN NULL ELSE posters.error_at END
+            imdb_id      = excluded.imdb_id,
+            image_tag    = excluded.image_tag,
+            source_etag  = excluded.source_etag,
+            updated_at   = excluded.updated_at,
+            name         = COALESCE(excluded.name, posters.name),
+            type         = COALESCE(excluded.type, posters.type),
+            options_hash = COALESCE(excluded.options_hash, posters.options_hash),
+            last_error   = CASE WHEN excluded.name IS NOT NULL OR excluded.type IS NOT NULL
+                                THEN NULL ELSE posters.last_error END,
+            error_at     = CASE WHEN excluded.name IS NOT NULL OR excluded.type IS NOT NULL
+                                THEN NULL ELSE posters.error_at END
         """,
         (
             item_id,
@@ -485,6 +506,7 @@ def save_poster(conn, item_id, imdb_id, image_tag, source_etag, name=None, type=
             datetime.now(timezone.utc).isoformat(),
             name,
             type,
+            options_hash,
         ),
     )
     conn.commit()
@@ -493,10 +515,10 @@ def save_poster(conn, item_id, imdb_id, image_tag, source_etag, name=None, type=
 def upsert_items(conn, items):
     """Write item metadata for a whole library run in a single transaction.
 
-    Existing rows keep their image_tag, source_etag, updated_at, last_error and
-    error_at; new rows start with those columns NULL. An item without an ``Id``
-    cannot be keyed at all and is skipped rather than aborting the run; a
-    missing ``Name``/``Type`` is stored as an empty string.
+    Existing rows keep their image_tag, source_etag, updated_at, last_error,
+    error_at and options_hash; new rows start with those columns NULL. An item
+    without an ``Id`` cannot be keyed at all and is skipped rather than aborting
+    the run; a missing ``Name``/``Type`` is stored as an empty string.
     """
     rows = []
     for item in items:

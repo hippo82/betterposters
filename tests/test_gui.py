@@ -17,7 +17,8 @@ from datetime import datetime, timezone
 import pytest
 import requests
 
-from app import btttr, config, db, gui, jellyfin, logbuf, main
+from app import btttr, config, db, gui, jellyfin, logbuf, main, settings
+from app.posters import options_hash
 
 from tests.support import fetch_all
 
@@ -802,8 +803,12 @@ def test_retry_clears_the_source_cache(
     # fake transport behind it.
     monkeypatch.setattr(btttr, "fetch_poster", REAL_FETCH_POSTER)
     monkeypatch.setattr(btttr, "_session", lambda: PosterSession())
+    # The cache is keyed by the options too, so the entry has to be seeded with
+    # the key the retry will actually look up - otherwise this test would pass
+    # with the clear removed, because the poisoned entry could never be hit.
+    opts = settings.current().poster_options()
     with btttr._cache_lock:
-        btttr._cache[("tt1", None)] = ("error", None, None)
+        btttr._cache[("tt1", None, options_hash(opts))] = ("error", None, None)
 
     response = client.post(
         f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5

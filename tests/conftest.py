@@ -3,7 +3,7 @@ import types
 
 import pytest
 
-from app import api, btttr, config, jellyfin, main
+from app import api, btttr, config, db, jellyfin, main, settings
 
 from tests.support import RunEnv
 
@@ -11,6 +11,14 @@ _CONFIG_KEYS = [k for k in vars(config) if k.isupper()]
 _LAST_RESULT_KEYS = tuple(main.last_result)
 _PROGRESS_DEFAULT = dict(main.progress)
 _UNSET = object()
+
+# A run needs a configured Jellyfin before it will touch anything. The tests
+# stub the client, so the address only has to be valid - but it has to be
+# stored, because the settings row is what a run reads. Pinned here so neither a
+# developer's .env (which may hold a real key) nor CI's empty environment can
+# decide what a test exercises.
+RUN_SERVER_URL = "http://jellyfin.test"
+RUN_API_KEY = "test-api-key"
 
 # app.api writes one row per request via db.log_api_request; the api_state
 # fixture replaces it with this recorder so the repository database stays clean.
@@ -102,6 +110,17 @@ def reset_btttr_cache():
 
 
 @pytest.fixture(autouse=True)
+def reset_settings_snapshot(monkeypatch):
+    """Every test starts the way a fresh process does: no snapshot loaded.
+
+    The snapshot is process state, so a run in one test would otherwise leak a
+    captured configuration into the next one - and a test that seeds a database
+    would see the previous test's row.
+    """
+    monkeypatch.setattr(settings, "_current", None)
+
+
+@pytest.fixture(autouse=True)
 def no_sleep(monkeypatch):
     """Keep retry loops (jellyfin.get_fresh_tag) instant in tests."""
     monkeypatch.setattr(jellyfin, "time", types.SimpleNamespace(sleep=lambda s: None))
@@ -142,7 +161,9 @@ def run_env(db_path, monkeypatch):
 
     Depends on ``db_path`` so ``run_once`` always opens a tmp database. The
     factory also pins ``RUN_INTERVAL_MINUTES`` because the repository's .env
-    sets 60, which would otherwise leak into every test.
+    sets 60, which would otherwise leak into every test, and stores a Jellyfin
+    address in the settings row: a run refuses to start without one, and the
+    row - not the environment - is what it reads.
     """
 
     def make(
@@ -161,12 +182,22 @@ def run_env(db_path, monkeypatch):
             upload_ok=upload_ok,
             fresh_tag=fresh_tag,
         )
-        monkeypatch.setattr(jellyfin, "get_media_items", lambda: env.items)
-        monkeypatch.setattr(jellyfin, "fetch_fresh_tags", lambda ids: env.fresh_tags)
+        monkeypatch.setattr(jellyfin, "get_media_items", lambda cfg=None: env.items)
+        monkeypatch.setattr(
+            jellyfin, "fetch_fresh_tags", lambda ids, cfg=None: env.fresh_tags
+        )
         monkeypatch.setattr(jellyfin, "upload_image", env.upload_image)
         monkeypatch.setattr(jellyfin, "get_fresh_tag", env.get_fresh_tag)
         monkeypatch.setattr(btttr, "fetch_poster", env.fetch_poster)
         monkeypatch.setattr(config, "RUN_INTERVAL_MINUTES", run_interval_minutes)
+        conn = db.init_db()
+        try:
+            settings.save(
+                {"jellyfin_url": RUN_SERVER_URL, "jellyfin_api_key": RUN_API_KEY},
+                conn,
+            )
+        finally:
+            conn.close()
         return env
 
     return make

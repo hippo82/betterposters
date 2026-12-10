@@ -9,7 +9,9 @@ SQLite database (db.py). Only these items are updated:
   3. items whose poster was changed by Jellyfin itself.
 
 Modules (app package):
-  config.py    environment configuration
+  config.py    infrastructure from the environment (ports, paths, log level)
+  settings.py  the stored configuration, read as one immutable snapshot
+  posters.py   btttr.cc URL scheme and the option hash that invalidates it
   jellyfin.py  Jellyfin API client
   btttr.py     btttr.cc poster source (ETag conditional GET)
   db.py        SQLite persistence
@@ -33,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 from typing import Any
 
-from . import btttr, config, db, jellyfin
+from . import btttr, config, db, jellyfin, posters, settings
 
 START_TIME = time.monotonic()
 sync_lock = threading.Lock()
@@ -42,6 +44,10 @@ _lock_fd = None
 
 logger = logging.getLogger(__name__)
 _logging_configured = False
+
+# Published as the reason of a run that could not start: the console shows it
+# until a URL and an API key are stored.
+UNCONFIGURED = "Jellyfin is not configured"
 
 
 def _setup_logging():
@@ -136,8 +142,9 @@ def result_snapshot():
         return dict(last_result)
 
 
-def _publish_result(updated, skipped, failed, started, by_type=None):
+def _publish_result(updated, skipped, failed, started, by_type=None, cfg=None):
     now = datetime.now(timezone.utc)
+    interval = (settings.current() if cfg is None else cfg).run_interval_minutes
     snapshot = {
         "updated": updated,
         "skipped": skipped,
@@ -149,14 +156,39 @@ def _publish_result(updated, skipped, failed, started, by_type=None):
         "skipped_series": (by_type or {}).get("Series", {}).get("skipped", 0),
         "errors_series": (by_type or {}).get("Series", {}).get("errors", 0),
         "last_run": now.isoformat(),
-        "next_run_at": (now + timedelta(minutes=config.RUN_INTERVAL_MINUTES)).isoformat()
-        if config.RUN_INTERVAL_MINUTES > 0 else None,
+        # A next run exists only in continuous mode, which is a deployment
+        # decision (`RUN_INTERVAL_MINUTES` in the environment); its distance is
+        # the editable interval, so a change shows up here from the next cycle.
+        "next_run_at": (
+            (now + timedelta(minutes=interval)).isoformat()
+            if config.RUN_INTERVAL_MINUTES > 0
+            else None
+        ),
         "duration_seconds": int(time.monotonic() - started),
         "uptime_seconds": int(time.monotonic() - START_TIME),
     }
     with result_lock:
         last_result.clear()
         last_result.update(snapshot)
+
+
+def _upload(item_id, data, cfg):
+    """Upload one poster, through the run's snapshot when there is one.
+
+    ``cfg=None`` means no snapshot was captured (a one-off retry), and the
+    argument is then left to :mod:`app.jellyfin`, which resolves the live
+    settings itself: one meaning, one call shape.
+    """
+    if cfg is None:
+        return jellyfin.upload_image(item_id, data)
+    return jellyfin.upload_image(item_id, data, cfg)
+
+
+def _fetch_source(imdb_id, etag, cfg):
+    """Fetch the source poster for one item, through the run's snapshot."""
+    if cfg is None:
+        return btttr.fetch_poster(imdb_id, etag)
+    return btttr.fetch_poster(imdb_id, etag, cfg.poster_options())
 
 
 def update_item(
@@ -170,11 +202,19 @@ def update_item(
     new_etag,
     current_tag,
     force=False,
+    *,
+    cfg=None,
+    options_hash=None,
 ) -> str:
     """Apply the update decision table to one already-checked item.
 
     Returns ``"updated"``, ``"skipped"`` or ``"error"``. Failures are logged
     and recorded on the item's row before the caller bumps its counters.
+
+    ``cfg`` is the run's snapshot; ``None`` means nobody captured one (a
+    one-off retry) and the collaborators resolve the live settings instead.
+    ``options_hash`` is the hash of the options this poster was fetched with,
+    stored on the row: it is how a later option change becomes visible.
     """
     item_id = item.get("Id")
     itype = item.get("Type") or "unknown"
@@ -189,15 +229,16 @@ def update_item(
         # 304 or a source error cannot be uploaded. The reason is mapped from
         # the source status so the row and the HTTP error say the same thing.
         if status == "changed":
-            if jellyfin.upload_image(item_id, data):
+            if _upload(item_id, data, cfg):
                 db.save_poster(
                     conn,
                     item_id,
                     imdb_id,
-                    jellyfin.get_fresh_tag(item_id, current_tag) or current_tag,
+                    jellyfin.get_fresh_tag(item_id, current_tag, cfg) or current_tag,
                     new_etag or db_etag,
                     name=item.get("Name"),
                     type=item.get("Type"),
+                    options_hash=options_hash,
                 )
                 return "updated"
             return fail("Jellyfin upload failed")
@@ -218,30 +259,32 @@ def update_item(
         if db_tag == current_tag:
             return "skipped"
         # Jellyfin replaced the poster -> restore the current btttr version
-        status2, data2, _ = btttr.fetch_poster(imdb_id, None)
-        if status2 == "changed" and jellyfin.upload_image(item_id, data2):
+        status2, data2, _ = _fetch_source(imdb_id, None, cfg)
+        if status2 == "changed" and _upload(item_id, data2, cfg):
             db.save_poster(
                 conn,
                 item_id,
                 imdb_id,
-                jellyfin.get_fresh_tag(item_id, current_tag) or current_tag,
+                jellyfin.get_fresh_tag(item_id, current_tag, cfg) or current_tag,
                 db_etag,
                 name=item.get("Name"),
                 type=item.get("Type"),
+                options_hash=options_hash,
             )
             return "updated"
         return fail(f"restore upload failed (source status: {status2})")
 
     # source changed (ratings / popularity) or new item -> upload
-    if jellyfin.upload_image(item_id, data):
+    if _upload(item_id, data, cfg):
         db.save_poster(
             conn,
             item_id,
             imdb_id,
-            jellyfin.get_fresh_tag(item_id, current_tag) or current_tag,
+            jellyfin.get_fresh_tag(item_id, current_tag, cfg) or current_tag,
             new_etag or db_etag,
             name=item.get("Name"),
             type=item.get("Type"),
+            options_hash=options_hash,
         )
         return "updated"
     return fail("upload failed")
@@ -352,6 +395,10 @@ def retry_item(
                 current_tag = (fresh_tags or {}).get(item_id) or db_tag
 
                 btttr.clear_cache()
+                # A single operation has nothing to freeze, so it reads the live
+                # snapshot: the fetch resolves the same options internally and
+                # the row records the hash of exactly that set.
+                source_opts = settings.current().poster_options()
                 status, data, new_etag = btttr.fetch_poster(imdb_id, None)
                 outcome = update_item(
                     conn,
@@ -364,6 +411,7 @@ def retry_item(
                     new_etag,
                     current_tag,
                     force=True,
+                    options_hash=posters.options_hash(source_opts),
                 )
                 _publish_progress(processed=1)
                 if outcome in ("updated", "skipped"):
@@ -401,12 +449,35 @@ def run_once(force, reason="scheduled"):
     started = time.monotonic()
     print(f"Update started ({reason})...")
     conn = db.init_db()
-    items = jellyfin.get_media_items()
+    # One snapshot for the whole run: a save that lands while this runs changes
+    # the next run, never this one.
+    cfg = settings.load(conn)
+
+    if not cfg.jellyfin_url or not cfg.jellyfin_api_key:
+        # Nothing to talk to yet. Returning before the library read keeps the
+        # database untouched: no upsert, no error row, and no pruning of rows
+        # that are merely unreachable behind an unconfigured install.
+        conn.close()
+        print(f"Skipping run ({reason}): {UNCONFIGURED}.")
+        _publish_result(0, 0, 1, started, cfg=cfg)
+        _publish_progress(
+            running=False,
+            phase=None,
+            total=0,
+            processed=0,
+            started_at=None,
+            reason=UNCONFIGURED,
+        )
+        return 1
+
+    opts = cfg.poster_options()
+    opts_hash = posters.options_hash(opts)
+    items = jellyfin.get_media_items(cfg)
 
     if items is None:
         print("Jellyfin library unreachable — skipping run (no pruning).")
         conn.close()
-        _publish_result(0, 0, 1, started)
+        _publish_result(0, 0, 1, started, cfg=cfg)
         _publish_progress(
             running=False,
             phase=None,
@@ -417,12 +488,12 @@ def run_once(force, reason="scheduled"):
         )
         return 1
 
-    fresh_tags = jellyfin.fetch_fresh_tags([item.get("Id") for item in items])
+    fresh_tags = jellyfin.fetch_fresh_tags([item.get("Id") for item in items], cfg)
 
     if fresh_tags is None:
         print("Jellyfin tag fetch failed — skipping run (no pruning).")
         conn.close()
-        _publish_result(0, 0, 1, started)
+        _publish_result(0, 0, 1, started, cfg=cfg)
         _publish_progress(
             running=False,
             phase=None,
@@ -439,9 +510,9 @@ def run_once(force, reason="scheduled"):
     db.upsert_items(conn, items)
 
     rows = {
-        item_id: (tag, etag)
-        for item_id, tag, etag in conn.execute(
-            "SELECT item_id, image_tag, source_etag FROM posters"
+        item_id: (tag, etag, source_hash)
+        for item_id, tag, etag, source_hash in conn.execute(
+            "SELECT item_id, image_tag, source_etag, options_hash FROM posters"
         )
     }
 
@@ -452,15 +523,17 @@ def run_once(force, reason="scheduled"):
         imdb_id = item.get("ProviderIds", {}).get("Imdb")
         if not imdb_id:
             continue
-        db_tag, db_etag = rows.get(item_id, (None, None))
-        tasks.append((item, imdb_id, db_tag, db_etag))
+        db_tag, db_etag, db_hash = rows.get(item_id, (None, None, None))
+        tasks.append((item, imdb_id, db_tag, db_etag, db_hash))
 
     def check(task):
-        item, imdb_id, db_tag, db_etag = task
-        if force:
-            status, data, etag = btttr.fetch_poster(imdb_id, None)
-        else:
-            status, data, etag = btttr.fetch_poster(imdb_id, db_etag)
+        item, imdb_id, db_tag, db_etag, db_hash = task
+        # The poster on the server was generated from other options, so it is
+        # the wrong image whatever its ETag says: ask unconditionally, because a
+        # 304 carries no bytes to upload. A row with no hash yet (written after
+        # the migration) heals here, on its first run.
+        request_etag = None if force or db_hash != opts_hash else db_etag
+        status, data, etag = btttr.fetch_poster(imdb_id, request_etag, opts)
         return item, imdb_id, db_tag, db_etag, status, data, etag
 
     _publish_progress(
@@ -475,7 +548,7 @@ def run_once(force, reason="scheduled"):
     try:
         results = []
         processed = 0
-        with ThreadPoolExecutor(max_workers=config.CHECK_WORKERS) as pool:
+        with ThreadPoolExecutor(max_workers=cfg.check_workers) as pool:
             futures = [pool.submit(check, task) for task in tasks]
             for future in as_completed(futures):
                 results.append(future.result())
@@ -494,7 +567,9 @@ def run_once(force, reason="scheduled"):
         def bump(itype, outcome):
             nonlocal updated, skipped, failed
             key = OUTCOME_COUNTERS[outcome]
-            by_type.setdefault(itype, {"updated": 0, "skipped": 0, "errors": 0})[key] += 1
+            by_type.setdefault(itype, {"updated": 0, "skipped": 0, "errors": 0})[
+                key
+            ] += 1
             if key == "updated":
                 updated += 1
             elif key == "skipped":
@@ -519,6 +594,8 @@ def run_once(force, reason="scheduled"):
                 new_etag,
                 current_tag,
                 force=force,
+                cfg=cfg,
+                options_hash=opts_hash,
             )
             bump(item.get("Type") or "unknown", outcome)
             processed += 1
@@ -537,7 +614,7 @@ def run_once(force, reason="scheduled"):
         conn.close()
         print(f"Summary: updated {updated}, skipped {skipped}, errors {failed}.")
         print(f"Update finished ({reason}).")
-        _publish_result(updated, skipped, failed, started, by_type)
+        _publish_result(updated, skipped, failed, started, by_type, cfg=cfg)
         _publish_progress(
             running=False, phase=None, total=len(results), processed=len(results)
         )
@@ -565,13 +642,45 @@ def _acquire_file_lock():
     _lock_fd.flush()
 
 
+def _check_configuration(cfg) -> bool:
+    """Whether the process may carry on with the configuration it has.
+
+    A console install boots before anyone has typed a Jellyfin address: the
+    operator fills it in from the browser, and until then every run publishes
+    :data:`UNCONFIGURED` instead of touching the library. A start without the
+    console has no way to be configured, so it still exits.
+    """
+    if cfg.jellyfin_url and cfg.jellyfin_api_key:
+        return True
+    if not config.GUI_PORT:
+        print(
+            "Error: Jellyfin is not configured. Set SERVER_URL and API_KEY in "
+            ".env, or set GUI_PORT and open the console."
+        )
+        return False
+    logger.warning(
+        "%s yet: runs report it until the console stores a Jellyfin URL and "
+        "API key (GUI_PORT=%s).",
+        UNCONFIGURED,
+        config.GUI_PORT,
+    )
+    return True
+
+
 def main():
     _setup_logging()
     print("BetterPosters — Jellyfin poster updater")
     print("=" * 50)
 
-    if not config.SERVER_URL or not config.API_KEY:
-        print("Error: SERVER_URL and/or API_KEY are not configured. Fill in the .env file.")
+    # The row must exist - and be read - before a server can answer a request
+    # about it, and before the first run captures its snapshot.
+    conn = db.init_db()
+    try:
+        cfg = settings.load(conn)
+    finally:
+        conn.close()
+
+    if not _check_configuration(cfg):
         sys.exit(1)
 
     _acquire_file_lock()
@@ -594,19 +703,23 @@ def main():
         )
 
     if config.RUN_INTERVAL_MINUTES > 0:
-        print(f"Continuous mode: update every {config.RUN_INTERVAL_MINUTES} min.")
+        print(f"Continuous mode: update every {cfg.run_interval_minutes} min.")
         if config.API_PORT:
             # load the API module lazily, only when an API port is configured
             from .api import ApiDeps, start_http_server
+
             try:
-                start_http_server(ApiDeps(
-                    run_once=run_once,
-                    sync_lock=sync_lock,
-                    last_result=last_result,
-                    start_time=START_TIME,
-                    # routes read the locked copy, never the live dict
-                    result_snapshot=result_snapshot,
-                ), port=int(config.API_PORT))
+                start_http_server(
+                    ApiDeps(
+                        run_once=run_once,
+                        sync_lock=sync_lock,
+                        last_result=last_result,
+                        start_time=START_TIME,
+                        # routes read the locked copy, never the live dict
+                        result_snapshot=result_snapshot,
+                    ),
+                    port=int(config.API_PORT),
+                )
             except OSError as e:
                 print(f"Warning: could not start API server: {e}")
 
@@ -645,8 +758,11 @@ def main():
         if config.RUN_INTERVAL_MINUTES <= 0:
             break
 
-        deadline = time.monotonic() + config.RUN_INTERVAL_MINUTES * 60
-        print(f"Next run in {config.RUN_INTERVAL_MINUTES} min...")
+        # Read per cycle, not once: a saved interval applies from the next
+        # sleep. One-shot mode above is a deployment fact and stays env-only.
+        interval = settings.current().run_interval_minutes
+        deadline = time.monotonic() + interval * 60
+        print(f"Next run in {interval} min...")
         while not shutdown_event.is_set() and time.monotonic() < deadline:
             time.sleep(1)
 
