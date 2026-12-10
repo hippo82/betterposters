@@ -311,6 +311,87 @@ describe("Library", () => {
     expect(await screen.findByText(/database is unavailable/i)).toBeVisible();
   });
 
+  it("settles when only error_at moves on a failed retry", async () => {
+    vi.useFakeTimers();
+    renderLibrary();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const row = screen.getByRole("row", { name: /The Simpsons/ });
+    const button = within(row).getByRole("button", {
+      name: /retry the simpsons/i,
+    });
+    await act(async () => {
+      fireEvent.click(button);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(button).toHaveTextContent(/^Retrying… The Simpsons$/);
+
+    vi.mocked(getItems).mockResolvedValue(
+      page({
+        items: ITEMS.map((item) =>
+          item.item_id === "def456"
+            ? { ...item, error_at: "2026-12-10T09:00:00+00:00" }
+            : item
+        ),
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+
+    expect(button).toHaveTextContent(/^Retry The Simpsons$/);
+    expect(button).toBeEnabled();
+  });
+
+  it("settles when only updated_at moves on a successful retry", async () => {
+    vi.useFakeTimers();
+    renderLibrary();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const row = screen.getByRole("row", { name: /Alien/ });
+    const button = within(row).getByRole("button", { name: /retry alien/i });
+    await act(async () => {
+      fireEvent.click(button);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(button).toHaveTextContent(/^Retrying… Alien$/);
+
+    vi.mocked(getItems).mockResolvedValue(
+      page({
+        items: ITEMS.map((item) =>
+          item.item_id === "abc123"
+            ? { ...item, updated_at: new Date().toISOString() }
+            : item
+        ),
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+
+    expect(button).toHaveTextContent(/^Retry Alien$/);
+    expect(button).toBeEnabled();
+  });
+
+  it("reports a timed-out retry instead of staying busy", async () => {
+    vi.mocked(retryItem).mockRejectedValue(
+      new DOMException("The operation timed out.", "TimeoutError"),
+    );
+    const user = userEvent.setup();
+    renderLibrary();
+
+    await screen.findByRole("row", { name: /Alien/ });
+    await user.click(screen.getByRole("button", { name: /retry alien/i }));
+
+    expect(await screen.findByText(/got no answer in 10 seconds/i))
+      .toBeVisible();
+    expect(screen.getByRole("button", { name: /retry alien/i })).toBeEnabled();
+  });
+
   it("shows a banner when the item list cannot be read", async () => {
     vi.mocked(getItems).mockRejectedValue(new Error("database unavailable"));
     renderLibrary();

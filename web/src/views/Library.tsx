@@ -117,9 +117,16 @@ function describeRetryError(error: Error): string {
 }
 
 interface RetryWatch {
-  lastError: string | null;
-  imageTag: string | null;
+  /** Row state at acceptance; any change means the retry has landed. */
+  signature: string;
   startedAt: number;
+}
+
+/** Everything a retry can move, in one comparable value. */
+function retrySignature(item: PosterItem): string {
+  return [item.last_error, item.image_tag, item.error_at, item.updated_at].join(
+    "\u0000",
+  );
 }
 
 interface RetryButtonProps {
@@ -247,11 +254,7 @@ export function Library() {
       let changed = false;
       for (const [itemId, watch] of Object.entries(current)) {
         const row = data.items.find((item) => item.item_id === itemId);
-        if (
-          !row ||
-          row.last_error !== watch.lastError ||
-          row.image_tag !== watch.imageTag
-        ) {
+        if (!row || retrySignature(row) !== watch.signature) {
           delete next[itemId];
           changed = true;
         }
@@ -265,8 +268,7 @@ export function Library() {
       setWatches((current) => ({
         ...current,
         [item.item_id]: {
-          lastError: item.last_error,
-          imageTag: item.image_tag,
+          signature: retrySignature(item),
           startedAt: Date.now(),
         },
       }));
