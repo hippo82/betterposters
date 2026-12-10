@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Settings, StatusResponse } from "../api";
+import type { Progress, Settings, StatusResponse } from "../api";
 import { getSettings, getStatus, run } from "../api";
 import { Dashboard } from "./Dashboard";
 
@@ -51,8 +51,10 @@ const SETTINGS: Settings = {
   api_port: 8080,
   gui_port: 8081,
   gui_bind: "0.0.0.0",
-  api_key: "***",
-  api_token: "***",
+  // Deliberately not the masked value the server sends: a panel that
+  // rendered whatever arrived would still show "***" in that case.
+  api_key: "secret-key",
+  api_token: "secret-token",
 };
 
 function runningStatus(): StatusResponse {
@@ -148,7 +150,7 @@ describe("Dashboard", () => {
     expect(bar).toHaveAttribute("aria-valuenow", "12");
     expect(bar).toHaveAttribute("aria-valuemax", "40");
     expect(screen.getByText("12 / 40 (30%)")).toBeVisible();
-    expect(screen.getByText(/scheduled/)).toBeVisible();
+    expect(screen.getByText("Reason: Scheduled run")).toBeVisible();
   });
 
   it("hides the progress bar when no run is in progress", async () => {
@@ -164,8 +166,13 @@ describe("Dashboard", () => {
 
     await user.click(await screen.findByRole("button", { name: "Refresh" }));
 
-    await waitFor(() => expect(run).toHaveBeenCalledWith(false));
-    expect(await screen.findByText("Refresh started.")).toBeVisible();
+    await waitFor(() => expect(run).toHaveBeenCalledWith(false, expect.anything()));
+    const signal = vi.mocked(run).mock.calls[0]?.[1];
+    expect(signal).toBeDefined();
+    expect((signal as AbortSignal).aborted).toBe(false);
+    const success = await screen.findByText("Refresh started.");
+    expect(success).toBeVisible();
+    expect(success).toHaveClass("text-ok");
   });
 
   it("keeps Force disabled until the confirmation checkbox is ticked", async () => {
@@ -179,7 +186,7 @@ describe("Dashboard", () => {
     expect(forceButton).toBeEnabled();
 
     await user.click(forceButton);
-    await waitFor(() => expect(run).toHaveBeenCalledWith(true));
+    await waitFor(() => expect(run).toHaveBeenCalledWith(true, expect.anything()));
   });
 
   it("disables both run buttons while a run is in progress", async () => {
@@ -215,6 +222,85 @@ describe("Dashboard", () => {
     ).toBeVisible();
     expect(screen.getByText("Yes")).toBeVisible();
     expect(screen.getAllByText("***")).toHaveLength(2);
+    expect(screen.queryByText("secret-key")).not.toBeInTheDocument();
+    expect(screen.queryByText("secret-token")).not.toBeInTheDocument();
     expect(screen.getByText(/container restart/i)).toBeVisible();
   });
+
+  it("falls back to a generic phase label for a phase this build does not know", async () => {
+    useStatus({
+      ...runningStatus(),
+      progress: {
+        ...runningStatus().progress,
+        phase: "indexing" as Progress["phase"],
+      },
+    });
+    renderDashboard();
+
+    expect(
+      await screen.findByRole("progressbar", { name: "Working" }),
+    ).toBeVisible();
+  });
+
+  it("renders 0 / 0 while a run has not counted its work yet", async () => {
+    useStatus({
+      ...FULL_STATUS,
+      progress: {
+        running: true,
+        phase: "checking",
+        total: 0,
+        processed: 0,
+        started_at: null,
+        reason: null,
+      },
+    });
+    renderDashboard();
+
+    const bar = await screen.findByRole("progressbar", {
+      name: "Checking posters",
+    });
+    expect(bar).toHaveAttribute("aria-valuenow", "0");
+    expect(bar).toHaveAttribute("aria-valuemax", "1");
+    expect(screen.getByText("0 / 0 (0%)")).toBeVisible();
+    expect(screen.queryByText(/NaN/)).not.toBeInTheDocument();
+  });
+
+  it("surfaces a failed POST as an inline error notice", async () => {
+    const user = userEvent.setup();
+    vi.mocked(run).mockRejectedValue(new Error("run in progress"));
+    renderDashboard();
+
+    await user.click(await screen.findByRole("button", { name: "Refresh" }));
+
+    const notice = await screen.findByText("run in progress");
+    expect(notice).toBeVisible();
+    expect(notice).toHaveClass("text-danger");
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled();
+  });
+
+  it("reports a timed-out POST instead of staying pending forever", async () => {
+    const user = userEvent.setup();
+    vi.mocked(run).mockRejectedValue(
+      new DOMException("The operation timed out.", "TimeoutError"),
+    );
+    renderDashboard();
+
+    await user.click(await screen.findByRole("button", { name: "Refresh" }));
+
+    const notice = await screen.findByText(/got no answer from the server/i);
+    expect(notice).toBeVisible();
+    expect(notice).toHaveClass("text-danger");
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled();
+  });
+
+  it("shows a banner when the status poll fails", async () => {
+    vi.mocked(getStatus).mockRejectedValue(new Error("database unavailable"));
+    renderDashboard();
+
+    expect(
+      await screen.findByText(/could not read the run status/i),
+    ).toBeVisible();
+    expect(screen.getByText(/database unavailable/)).toBeVisible();
+  });
 });
+

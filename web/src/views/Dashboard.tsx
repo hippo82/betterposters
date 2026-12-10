@@ -8,10 +8,26 @@ import { usePolling } from "../hooks/usePolling";
 
 const RUNNING_POLL_MS = 2_000;
 const IDLE_POLL_MS = 5_000;
+const RUN_TIMEOUT_MS = 10_000;
 
 const MISSING = "—";
 
-type Notice = { tone: "info" | "error"; text: string };
+type Notice = { tone: "success" | "info" | "error"; text: string };
+
+const NOTICE_COLOUR: Record<Notice["tone"], string> = {
+  success: "text-ok",
+  info: "text-warn",
+  error: "text-danger",
+};
+
+// The server's `progress.reason` values; anything else is humanised below
+// rather than shown as the raw token.
+const RUN_REASONS: Record<string, string> = {
+  scheduled: "Scheduled run",
+  force: "Manual run with force",
+  gui: "Started from the console",
+  "gui-retry": "Retrying one item",
+};
 
 const BUTTON =
   "inline-flex min-h-8 items-center rounded-panel border px-2.5 text-[12px] transition-colors duration-150 ease-out active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50";
@@ -45,6 +61,23 @@ function formatDuration(value: number | null | undefined): string {
   const hours = Math.floor(minutes / 60);
   const restMinutes = minutes % 60;
   return restMinutes ? `${hours}h ${restMinutes}m` : `${hours}h`;
+}
+
+function describeReason(reason: string | null | undefined): string | null {
+  if (!reason) return null;
+  const known = RUN_REASONS[reason];
+  if (known) return known;
+  const words = reason.replace(/[-_]+/g, " ").trim();
+  return words ? words.charAt(0).toUpperCase() + words.slice(1) : reason;
+}
+
+function describeRunError(error: Error): string {
+  if (error.name === "TimeoutError" || error.name === "AbortError") {
+    return `The console got no answer from the server in ${
+      RUN_TIMEOUT_MS / 1000
+    } seconds. Check the GUI log and try again.`;
+  }
+  return error.message || "Could not start the run.";
 }
 
 function Fact({
@@ -88,7 +121,8 @@ export function Dashboard() {
   }, [isRunning]);
 
   const mutation = useMutation<{ status: string }, Error, boolean>({
-    mutationFn: (forceRun) => run(forceRun),
+    mutationFn: (forceRun) =>
+      run(forceRun, AbortSignal.timeout(RUN_TIMEOUT_MS)),
     onSuccess: (result) => {
       if (result.status === "already running") {
         setNotice({
@@ -97,22 +131,20 @@ export function Dashboard() {
             "A run is already in progress. The buttons re-enable when it finishes.",
         });
       } else {
-        setNotice({ tone: "info", text: "Refresh started." });
+        setNotice({ tone: "success", text: "Refresh started." });
         setForce(false);
       }
       void queryClient.invalidateQueries({ queryKey: ["status"] });
     },
     onError: (error) => {
-      setNotice({
-        tone: "error",
-        text: error.message || "Could not start the run.",
-      });
+      setNotice({ tone: "error", text: describeRunError(error) });
     },
   });
 
   const last: Partial<StatusResponse["last_result"]> =
     status.data?.last_result ?? {};
   const progress = status.data?.progress ?? {};
+  const reason = describeReason(progress.reason);
   const busy = isRunning || mutation.isPending;
 
   return (
@@ -153,9 +185,7 @@ export function Dashboard() {
           {notice
             ? (
               <p
-                className={`mt-1 text-[12px] ${
-                  notice.tone === "error" ? "text-danger" : "text-warn"
-                }`}
+                className={`mt-1 text-[12px] ${NOTICE_COLOUR[notice.tone]}`}
               >
                 {notice.text}
               </p>
@@ -178,10 +208,10 @@ export function Dashboard() {
             </h2>
             <div className="mt-2">
               <ProgressBar progress={progress} />
-              {progress.reason
+              {reason
                 ? (
                   <p className="mt-1.5 text-[12px] text-muted">
-                    Reason: {progress.reason}
+                    Reason: {reason}
                   </p>
                 )
                 : null}

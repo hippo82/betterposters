@@ -1,6 +1,8 @@
 import type { Progress } from "../api";
 
-const PHASE_LABELS: Record<NonNullable<Progress["phase"]>, string> = {
+// `string` keys, not the `Progress["phase"]` union: the server can publish a
+// phase this build does not know yet, and that must not render as "undefined".
+const PHASE_LABELS: Record<string, string> = {
   checking: "Checking posters",
   uploading: "Uploading posters",
   retrying: "Retrying an item",
@@ -19,7 +21,7 @@ export function ProgressBar({ progress }: { progress: Partial<Progress> }) {
   const percent = total > 0
     ? Math.min(100, Math.round((processed / total) * 100))
     : 0;
-  const phase = progress.phase ? PHASE_LABELS[progress.phase] : "Working";
+  const phase = (progress.phase && PHASE_LABELS[progress.phase]) ?? "Working";
   // A run that has not counted its work yet still needs a valid max/now pair.
   const max = total > 0 ? total : Math.max(processed, 1);
   const now = Math.min(processed, max);
