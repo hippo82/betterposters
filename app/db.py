@@ -97,10 +97,15 @@ SETTINGS_DEFAULTS: dict[str, str | int] = {
 
 ENV_TOKEN_NAME = "env-import"
 _ENV_TOKEN_MARKER = "env_token_imported"
+_OPTIONS_BACKFILLED_MARKER = "options_hash_backfilled"
 
 
 def init_db() -> sqlite3.Connection:
     conn = sqlite3.connect(config.DB_PATH)
+    # SQLite creates the file with the process umask (0644 typically) and the
+    # settings row - which holds the Jellyfin key - is written further down, so
+    # the mode is tightened before the first row is stored, not after.
+    _restrict_db_file(config.DB_PATH)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS posters (
             item_id     TEXT PRIMARY KEY,
@@ -135,6 +140,8 @@ def init_db() -> sqlite3.Connection:
     import_env_token(conn)
     backfill_options_hash(conn)
 
+    # Repeated after the migration: the mode is the invariant, so a file
+    # replaced or recreated by the steps above ends up restricted as well.
     _restrict_db_file(config.DB_PATH)
     return conn
 
@@ -145,7 +152,8 @@ def seed_settings(conn: sqlite3.Connection) -> bool:
     Returns ``True`` when the row was inserted. It is inserted only when absent:
     values saved from the GUI must survive every later start and retry.
     ``INSERT OR IGNORE`` additionally keeps two simultaneous boots from
-    colliding on the single allowed ``id``.
+    colliding on the single allowed ``id``; the reported result is what the
+    statement actually wrote, not what was attempted.
 
     Seeding is lenient - a value outside a closed set or below a floor falls
     back to the default with a warning - so an old ``.env`` can never stop the
@@ -154,7 +162,7 @@ def seed_settings(conn: sqlite3.Connection) -> bool:
     if conn.execute("SELECT 1 FROM settings WHERE id = 1").fetchone():
         return False
     values = _settings_values()
-    conn.execute(
+    cursor = conn.execute(
         """
         INSERT OR IGNORE INTO settings (
             id, jellyfin_url, jellyfin_api_key, poster_lang, poster_trend_tags,
@@ -175,6 +183,10 @@ def seed_settings(conn: sqlite3.Connection) -> bool:
         values,
     )
     conn.commit()
+    if cursor.rowcount <= 0:
+        # Another process won the race between the check and the insert.
+        logger.info("settings row already present; nothing was seeded")
+        return False
     logger.info(
         "seeded settings from the environment (jellyfin_url=%s, poster_lang=%s)",
         values["jellyfin_url"] or "<unset>",
@@ -191,6 +203,10 @@ def import_env_token(conn: sqlite3.Connection) -> bool:
     not resurrected by the next start. An empty ``API_TOKEN`` imports nothing
     and leaves the marker unset, so a deployment that sets it later still gets
     the import.
+
+    Returns ``True`` only when a token row was actually written. A row that
+    already exists (a lost marker) is reported as not imported while the marker
+    is still recorded, which makes the guard hold again on the next start.
     """
     token = config.API_TOKEN or ""
     if not token:
@@ -203,7 +219,7 @@ def import_env_token(conn: sqlite3.Connection) -> bool:
     # The timestamp comes from SQLite's clock: ``init_db`` runs on every start,
     # and ``save_poster``'s ``updated_at`` is pinned by patching this module's
     # ``datetime``, which the migration must not consume.
-    conn.execute(
+    cursor = conn.execute(
         """
         INSERT OR IGNORE INTO api_tokens
             (id, name, prefix, token_hash, source, created_at)
@@ -224,6 +240,12 @@ def import_env_token(conn: sqlite3.Connection) -> bool:
         (_ENV_TOKEN_MARKER,),
     )
     conn.commit()
+    if cursor.rowcount <= 0:
+        logger.info(
+            "the %r API token already existed; recorded the import marker",
+            ENV_TOKEN_NAME,
+        )
+        return False
     logger.info("imported API_TOKEN as the %r API token", ENV_TOKEN_NAME)
     return True
 
@@ -231,15 +253,42 @@ def import_env_token(conn: sqlite3.Connection) -> bool:
 def backfill_options_hash(conn: sqlite3.Connection) -> int:
     """Stamp rows that predate the poster options with the hash they used.
 
-    Only ``NULL`` rows are touched: a row that already carries the hash of the
-    options it was fetched with must keep it, or its next run would refetch and
-    re-upload the poster. The hash is taken from the seeded options, including
-    the seeded language, so an installation that does not use ``en`` does not
-    re-upload its library on upgrade. Returns the number of rows stamped.
+    A row is stamped when it has a hash of ``NULL`` *and* an ``image_tag``: the
+    tag means a poster was actually fetched under the legacy options, so the
+    hash belongs to that image. Without the second condition ``upsert_items``
+    rows - the item is known, its poster was never fetched - would be stamped
+    with the current options and then skipped by the run forever, because
+    "hash equals current" is the skip condition.
+
+    The ``meta`` marker makes this a one-off. A row written *after* the
+    migration keeps its ``NULL`` hash and is healed by the run itself: the run
+    compares the stored hash against the current one (added with the btttr
+    switch), and ``NULL`` differs, so the row counts as generated with other
+    options and is refetched once. Re-running the backfill instead would stamp
+    such a row as current and skip it - the very bug the predicate prevents - so
+    the marker, not the absence of ``NULL`` rows, is what ends the migration.
+
+    The hash is taken from the seeded options, including the seeded language, so
+    an installation that does not use ``en`` does not re-upload its library on
+    upgrade. Returns the number of rows stamped.
     """
+    if conn.execute(
+        "SELECT 1 FROM meta WHERE key = ?", (_OPTIONS_BACKFILLED_MARKER,)
+    ).fetchone():
+        return 0
     cursor = conn.execute(
-        "UPDATE posters SET options_hash = ? WHERE options_hash IS NULL",
+        "UPDATE posters SET options_hash = ? "
+        "WHERE options_hash IS NULL AND image_tag IS NOT NULL",
         (options_hash(_stored_options(conn)),),
+    )
+    # Recorded even when nothing matched: an empty table has nothing to
+    # backfill, and rows added later must not be stamped by a later start.
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO meta (key, value)
+        SELECT ?, strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')
+        """,
+        (_OPTIONS_BACKFILLED_MARKER,),
     )
     conn.commit()
     if cursor.rowcount > 0:

@@ -268,12 +268,48 @@ def test_without_an_env_token_nothing_is_imported_or_marked(db_path, monkeypatch
     )
 
 
+def test_an_env_token_set_after_the_first_boot_is_imported_once(db_path, monkeypatch):
+    """The absent marker is what keeps a later deployment's token importable."""
+    monkeypatch.setattr(config, "API_TOKEN", "")
+    db.init_db().close()
+    assert fetch_all(db_path, "SELECT * FROM api_tokens") == []
+
+    monkeypatch.setattr(config, "API_TOKEN", "abc12345-xyz")
+    db.init_db().close()
+    db.init_db().close()
+
+    assert fetch_all(db_path, "SELECT name, source FROM api_tokens") == [
+        ("env-import", "env")
+    ]
+    assert (
+        fetch_all(db_path, "SELECT * FROM meta WHERE key = 'env_token_imported'") != []
+    )
+
+
+def test_a_lost_marker_cannot_duplicate_the_env_token(db_path, monkeypatch):
+    """``INSERT OR IGNORE`` reports zero rows, so the marker is still set once."""
+    monkeypatch.setattr(config, "API_TOKEN", "abc12345-xyz")
+    conn = db.init_db()
+    conn.execute("DELETE FROM meta WHERE key = 'env_token_imported'")
+    conn.commit()
+
+    assert db.import_env_token(conn) is False
+
+    assert fetch_all(db_path, "SELECT COUNT(*) FROM api_tokens") == [(1,)]
+    assert (
+        fetch_all(db_path, "SELECT * FROM meta WHERE key = 'env_token_imported'") != []
+    )
+    conn.close()
+
+
 def test_backfill_stamps_only_the_rows_without_a_hash(db_path, monkeypatch):
     monkeypatch.setattr(config, "POSTER_LANG", "en")
     conn = db.init_db()
+    conn.execute("DELETE FROM meta WHERE key = 'options_hash_backfilled'")
     conn.executemany(
-        "INSERT INTO posters (item_id, imdb_id, options_hash) VALUES (?, ?, ?)",
-        [("old", "tt1", None), ("done", "tt2", "deadbeefdeadbeef")],
+        "INSERT INTO posters (item_id, imdb_id, image_tag, options_hash) "
+        "VALUES (?, ?, ?, ?)",
+        [("old", "tt1", "tag1", None), ("done", "tt2", "tag2", "deadbeefdeadbeef")],
     )
     conn.commit()
     conn.close()
@@ -286,11 +322,64 @@ def test_backfill_stamps_only_the_rows_without_a_hash(db_path, monkeypatch):
     }
 
 
+def test_the_backfill_skips_rows_whose_poster_was_never_fetched(db_path, monkeypatch):
+    """A pre-upgrade row without an ``image_tag`` has no poster to re-upload.
+
+    Stamping it would make the first run treat the row as already generated
+    with the current options and skip it forever.
+    """
+    monkeypatch.setattr(config, "POSTER_LANG", "en")
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE posters (item_id TEXT PRIMARY KEY, imdb_id TEXT, "
+        "image_tag TEXT, source_etag TEXT, updated_at TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO posters (item_id, imdb_id, image_tag) VALUES (?, ?, ?)",
+        [("fetched", "tt1", "tag1"), ("never", "tt2", None)],
+    )
+    conn.commit()
+    conn.close()
+
+    db.init_db().close()
+
+    assert dict(fetch_all(db_path, "SELECT item_id, options_hash FROM posters")) == {
+        "fetched": posters.options_hash(posters.PosterOptions()),
+        "never": None,
+    }
+
+
+def test_a_fetched_row_added_after_the_backfill_is_left_for_the_run(
+    db_path, monkeypatch
+):
+    """The marker makes the backfill a one-off; a later ``NULL`` hash heals in the run.
+
+    A row written after the migration has no hash, so the run's ``row hash !=
+    current hash`` comparison already treats it as "generated with other
+    options" and refetches it once - re-running the backfill would instead
+    stamp it as current and skip it.
+    """
+    monkeypatch.setattr(config, "POSTER_LANG", "en")
+    conn = db.init_db()
+    conn.execute("INSERT INTO posters (item_id, image_tag) VALUES ('late', 'tag1')")
+    conn.commit()
+    conn.close()
+
+    db.init_db().close()
+
+    assert fetch_all(db_path, "SELECT options_hash FROM posters") == [(None,)]
+    assert (
+        fetch_all(db_path, "SELECT * FROM meta WHERE key = 'options_hash_backfilled'")
+        != []
+    )
+
+
 def test_the_backfilled_hash_uses_the_seeded_language(db_path, monkeypatch):
     """A Polish install must not re-upload its library: the hash carries ``pl``."""
     monkeypatch.setattr(config, "POSTER_LANG", "pl")
     conn = db.init_db()
-    conn.execute("INSERT INTO posters (item_id) VALUES ('old')")
+    conn.execute("DELETE FROM meta WHERE key = 'options_hash_backfilled'")
+    conn.execute("INSERT INTO posters (item_id, image_tag) VALUES ('old', 'tag1')")
     conn.commit()
     conn.close()
 
@@ -305,6 +394,22 @@ def test_the_database_file_is_readable_by_its_owner_only(db_path):
     db.init_db().close()
 
     assert stat.S_IMODE(os.stat(db_path).st_mode) == 0o600
+
+
+def test_the_database_is_private_before_the_key_is_written(db_path, monkeypatch):
+    """``sqlite3.connect`` creates 0644; the mode must be fixed before seeding."""
+    seen = []
+    seed_settings = db.seed_settings
+
+    def observe(conn):
+        seen.append(stat.S_IMODE(os.stat(db_path).st_mode))
+        return seed_settings(conn)
+
+    monkeypatch.setattr(db, "seed_settings", observe)
+
+    db.init_db().close()
+
+    assert seen == [0o600]
 
 
 def test_an_unwritable_path_does_not_stop_the_boot(tmp_path, monkeypatch):
