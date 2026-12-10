@@ -10,7 +10,10 @@ changes the next run and not this one.
 field is invalid), writes only the keys it was given, bumps ``revision`` in the
 same statement, **commits**, and only then rebinds the module reference in one
 assignment. A reader therefore sees either the old snapshot or the new one -
-never a mix of the two, and never a value the database refused.
+never a mix of the two, and never a value the database refused. Passed a
+connection with an open transaction, it writes inside a savepoint and leaves
+the commit to the caller: someone else's pending work is never committed as a
+side effect of saving settings.
 
 Before the first :func:`load`, :func:`current` answers with the values a fresh
 row would hold (``db.SETTINGS_DEFAULTS``) instead of raising: the process needs
@@ -30,7 +33,7 @@ import sqlite3
 import threading
 from collections.abc import Mapping
 from contextlib import closing
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from urllib.parse import urlparse
 
 from . import config, db
@@ -80,7 +83,9 @@ class Settings:
     """
 
     jellyfin_url: str
-    jellyfin_api_key: str
+    # A secret: keep it out of repr()/str(), which end up in logs and tracebacks.
+    # ``dataclasses.asdict`` still includes it, because the writer needs it.
+    jellyfin_api_key: str = field(repr=False)
     poster_lang: str
     poster_trend_tags: bool
     poster_quality_tags: bool
@@ -134,6 +139,7 @@ _SELECT = f"SELECT {', '.join(_COLUMNS)} FROM settings WHERE id = 1"
 # load(). Readers need no lock: the module reference is read and written in one
 # assignment.
 _lock = threading.Lock()
+_SAVEPOINT = "settings_write"
 _current: Settings | None = None
 
 
@@ -173,6 +179,13 @@ def save(
     Raises :class:`SettingsError` (nothing written) for an invalid value or an
     unknown key. The new snapshot replaces the module reference only after the
     commit succeeded, so ``current()`` never points at rejected data.
+
+    Transaction ownership: ``save`` commits only when nobody else has a
+    transaction open. Passed a connection that already holds one, the write
+    joins it inside a savepoint and is left for the caller to commit - their
+    pending work is never committed as a side effect. The snapshot then shows a
+    write the caller's transaction can still roll back; a later ``load()``
+    re-reads the row and is the authority.
     """
     errors = validate(patch)
     if errors:
@@ -256,11 +269,21 @@ def _int_error(name: str, value: object) -> str | None:
 
 
 def _url_error(value: str) -> str | None:
-    """``http(s)`` with a host, no trailing slash, or empty for "unset"."""
+    """``http(s)`` with a host, no whitespace, no trailing slash; empty = unset.
+
+    ``urlparse`` is not total: an unbalanced IPv6 bracket raises
+    ``ValueError``. Validation must answer with a field message, never with an
+    exception - a 500 in place of the form's 422.
+    """
     if value == "":
         return None
-    parsed = urlparse(value)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if any(char.isspace() for char in value):
+        return "must not contain spaces"
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        return "must be an http(s) URL"
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return "must be an http(s) URL"
     if value.endswith("/"):
         return "must not end with a slash"
@@ -284,18 +307,47 @@ def _load(conn: sqlite3.Connection) -> Settings:
 def _save(conn: sqlite3.Connection, values: dict[str, object]) -> Settings:
     global _current
     with _lock:
-        if conn.execute("SELECT 1 FROM settings WHERE id = 1").fetchone() is None:
-            _insert(conn, values)
+        if conn.in_transaction:
+            # The transaction the caller already has open is theirs: the write
+            # joins it inside a savepoint and is left for them to commit. Their
+            # pending work is never committed as a side effect of a save.
+            _apply_in_savepoint(conn, values)
         else:
-            _update(conn, values)
-        # Commit before the reference moves: a reader must never be handed a
-        # snapshot the database did not accept.
-        conn.commit()
+            _apply(conn, values)
+            # Durable before the reference moves: a reader must never be handed
+            # a snapshot the database did not accept. (No savepoint here: a
+            # RELEASE of an outermost savepoint commits in SQLite, which would
+            # move this commit to a place the code does not say it is.)
+            conn.commit()
         snapshot = _read(conn)
         if snapshot is None:
             raise RuntimeError("the settings row disappeared during save")
         _current = snapshot
     return snapshot
+
+
+def _apply(conn: sqlite3.Connection, values: dict[str, object]) -> None:
+    if conn.execute("SELECT 1 FROM settings WHERE id = 1").fetchone() is None:
+        _insert(conn, values)
+    else:
+        _update(conn, values)
+
+
+def _apply_in_savepoint(conn: sqlite3.Connection, values: dict[str, object]) -> None:
+    """Write atomically inside a transaction this module does not own.
+
+    A savepoint, not a bare statement: the insert-or-update and the revision
+    bump are all-or-nothing, and a failed statement rolls back only this write,
+    leaving the caller's transaction exactly as it found it.
+    """
+    conn.execute(f"SAVEPOINT {_SAVEPOINT}")
+    try:
+        _apply(conn, values)
+    except Exception:
+        conn.execute(f"ROLLBACK TO SAVEPOINT {_SAVEPOINT}")
+        conn.execute(f"RELEASE SAVEPOINT {_SAVEPOINT}")
+        raise
+    conn.execute(f"RELEASE SAVEPOINT {_SAVEPOINT}")
 
 
 def _update(conn: sqlite3.Connection, values: dict[str, object]) -> None:

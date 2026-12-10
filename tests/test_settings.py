@@ -114,6 +114,16 @@ def test_a_snapshot_cannot_be_modified():
         cfg.poster_lang = "pl"  # type: ignore[misc]
 
 
+def test_the_api_key_is_kept_out_of_repr_and_str():
+    """A snapshot ends up in a log or a traceback; the secret must not."""
+    cfg = dataclasses.replace(settings.current(), jellyfin_api_key="sample-key-value")
+
+    assert "sample-key-value" not in repr(cfg)
+    assert "sample-key-value" not in str(cfg)
+    # the writer still needs the value: only the displayed form omits it
+    assert dataclasses.asdict(cfg)["jellyfin_api_key"] == "sample-key-value"
+
+
 def test_load_reads_the_seeded_row(db_path, monkeypatch):
     monkeypatch.setattr(config, "SERVER_URL", "https://jelly.example/jellyfin")
     monkeypatch.setattr(config, "API_KEY", "key-from-the-environment")
@@ -297,11 +307,34 @@ class _CommitFails:
     def __init__(self, conn):
         self._conn = conn
 
+    @property
+    def in_transaction(self):
+        return self._conn.in_transaction
+
     def execute(self, sql, parameters=()):
         return self._conn.execute(sql, parameters)
 
     def commit(self):
         raise sqlite3.OperationalError("disk I/O error")
+
+
+class _UpdateFails:
+    """Connection proxy whose ``UPDATE`` fails, as a locked database would."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    @property
+    def in_transaction(self):
+        return self._conn.in_transaction
+
+    def execute(self, sql, parameters=()):
+        if sql.startswith("UPDATE"):
+            raise sqlite3.OperationalError("database is locked")
+        return self._conn.execute(sql, parameters)
+
+    def commit(self):
+        return self._conn.commit()
 
 
 def test_a_failed_commit_does_not_swap_the_snapshot(db_path, seeded):
@@ -316,6 +349,50 @@ def test_a_failed_commit_does_not_swap_the_snapshot(db_path, seeded):
 
     assert settings.current() is captured
     assert _row(db_path)["poster_lang"] == captured.poster_lang
+
+
+def test_a_failed_write_inside_a_callers_transaction_rolls_back_only_itself(
+    db_path, seeded
+):
+    """The savepoint is released on the way out: the caller's transaction is
+    still theirs, and nothing of the failed save survives."""
+    conn = db.init_db()
+    conn.execute("INSERT INTO posters (item_id) VALUES ('pending')")
+    captured = settings.load(conn)
+
+    with pytest.raises(sqlite3.OperationalError):
+        settings.save({"poster_lang": "pl"}, _UpdateFails(conn))
+
+    assert conn.in_transaction
+    assert settings.current() is captured
+
+    conn.commit()
+
+    assert fetch_all(db_path, "SELECT item_id FROM posters") == [("pending",)]
+    assert _row(db_path)["poster_lang"] == captured.poster_lang
+    conn.close()
+
+
+def test_save_does_not_commit_a_callers_open_transaction(db_path, seeded):
+    """A connection handed in with pending work keeps ownership of it.
+
+    An uncommitted write on that connection must stay uncommitted, and the
+    settings write joins it rather than committing it behind the caller's back.
+    """
+    conn = db.init_db()
+    conn.execute("INSERT INTO posters (item_id) VALUES ('pending')")
+
+    settings.save({"poster_lang": "pl"}, conn)
+
+    assert conn.in_transaction
+    assert fetch_all(db_path, "SELECT item_id FROM posters") == []
+    assert _row(db_path)["poster_lang"] == db.SETTINGS_DEFAULTS["poster_lang"]
+
+    conn.commit()
+
+    assert fetch_all(db_path, "SELECT item_id FROM posters") == [("pending",)]
+    assert _row(db_path)["poster_lang"] == "pl"
+    conn.close()
 
 
 # --- validation ------------------------------------------------------------
@@ -357,8 +434,17 @@ def test_each_valid_value_passes_validation(name):
 _INVALID: list[tuple[str, object]] = [
     ("jellyfin_url", "ftp://jelly.example"),
     ("jellyfin_url", "jelly.example"),
-    ("jellyfin_url", "https://jelly.example/"),
     ("jellyfin_url", "//jelly.example"),
+    ("jellyfin_url", "https://jelly.example/"),
+    # a host is required: an empty authority is not a server
+    ("jellyfin_url", "https://@"),
+    ("jellyfin_url", "https://:8080"),
+    # spaces are percent-encoded in a URL, never literal
+    ("jellyfin_url", "https://jelly.example "),
+    ("jellyfin_url", " https://jelly.example"),
+    ("jellyfin_url", "https://exa mple.com"),
+    # urlparse itself raises here; validation must still answer with a message
+    ("jellyfin_url", "http://[::1"),
     ("jellyfin_url", 5),
     ("jellyfin_api_key", None),
     ("jellyfin_api_key", 5),
@@ -403,6 +489,33 @@ def test_every_bad_field_is_reported_in_one_pass():
 
 def test_an_empty_url_and_a_blank_key_are_allowed():
     assert settings.validate({"jellyfin_url": "", "jellyfin_api_key": ""}) == {}
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://jellyfin.local:8096",
+        "https://jelly.example/jellyfin",
+        "http://[::1]:8096",
+        "https://jelly.example:8920/jellyfin",
+    ],
+)
+def test_http_shaped_urls_are_accepted(url):
+    assert settings.validate({"jellyfin_url": url}) == {}
+
+
+def test_an_unparsable_url_is_a_field_error_not_an_exception():
+    """``urlparse("http://[::1")`` raises; validation must not."""
+    errors = settings.validate({"jellyfin_url": "http://[::1"})
+
+    assert set(errors) == {"jellyfin_url"}
+
+
+def test_an_unparsable_url_reaches_save_as_a_field_error(seeded):
+    with pytest.raises(settings.SettingsError) as excinfo:
+        settings.save({"jellyfin_url": "http://[::1"})
+
+    assert set(excinfo.value.errors) == {"jellyfin_url"}
 
 
 def test_turning_genre_and_rating_both_off_is_allowed():
