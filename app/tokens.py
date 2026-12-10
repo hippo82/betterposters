@@ -8,8 +8,11 @@ the GUI and the logs can show to tell two tokens apart.
 
 Verification is timing-safe over the whole table: every stored digest is
 compared with :func:`hmac.compare_digest`, and the number of comparisons does
-not depend on which row matched. A revoked row is skipped, so revoking takes
-effect on the next request.
+not depend on which row matched. Revocation is applied to the *result* of that
+comparison, not to the query: rows of revoked tokens are fetched and compared
+like any other, and their match is then discarded. Do not add
+``WHERE revoked_at IS NULL`` to the lookup - it is what keeps the timing uniform
+between a revoked token, a wrong token and an absent one.
 
 Two operational rules live here rather than in the routes:
 
@@ -164,6 +167,8 @@ def _verify(conn: sqlite3.Connection, token: str) -> bool:
     if matched is None:
         return False
 
+    # The audit write is best effort: the token has already authenticated, so a
+    # database that refuses the write must not turn this into a denial.
     _touch(conn, matched)
     return True
 
@@ -176,7 +181,16 @@ def _matches_env(token: str) -> bool:
 
 
 def _touch(conn: sqlite3.Connection, token_id: str) -> None:
-    """Record the use, at most once per :data:`LAST_USED_INTERVAL` per token."""
+    """Record the use, at most once per :data:`LAST_USED_INTERVAL` per token.
+
+    The stamp is a reservation, taken before the write so two concurrent
+    requests cannot both decide to write. A failed write releases it again:
+    otherwise one failure would suppress the audit record for a full minute.
+
+    Called for a token that has already authenticated, so a refused write is
+    logged and otherwise ignored - the request stands, and the next one tries
+    the write again instead of trusting a stamp for a write that never landed.
+    """
     now = time.monotonic()
     with _last_used_lock:
         last = _last_used_writes.get(token_id)
@@ -192,11 +206,22 @@ def _touch(conn: sqlite3.Connection, token_id: str) -> None:
                 del _last_used_writes[key]
     # Outside the lock: the decision is made, and holding it across the write
     # would serialise every authenticated request behind the database.
-    conn.execute(
-        "UPDATE api_tokens SET last_used_at = ? WHERE id = ? AND revoked_at IS NULL",
-        (_now(), token_id),
-    )
-    conn.commit()
+    try:
+        # ``WHERE revoked_at IS NULL`` is about the audit column, not about
+        # authentication: a revoke that lands between the lookup and this write
+        # must not stamp a row that no longer counts as used.
+        conn.execute(
+            "UPDATE api_tokens SET last_used_at = ? "
+            "WHERE id = ? AND revoked_at IS NULL",
+            (_now(), token_id),
+        )
+        conn.commit()
+    except sqlite3.Error as exc:
+        with _last_used_lock:
+            _last_used_writes.pop(token_id, None)
+        logger.warning(
+            "could not record last_used_at for API token %s: %s", token_id, exc
+        )
 
 
 def revoke(token_id: str, conn: sqlite3.Connection | None = None) -> bool:
