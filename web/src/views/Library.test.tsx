@@ -1,0 +1,275 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  ApiError,
+  getItems,
+  type ItemsResponse,
+  type PosterItem,
+  retryItem,
+} from "../api";
+import { Library } from "./Library";
+
+vi.mock("../api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api")>();
+  return { ...actual, getItems: vi.fn(), retryItem: vi.fn() };
+});
+
+const NOW = Date.now();
+
+const ITEMS: PosterItem[] = [
+  {
+    item_id: "abc123",
+    imdb_id: "tt0068646",
+    image_tag: "tag-a",
+    source_etag: '"e1"',
+    updated_at: new Date(NOW - 3.5 * 3_600_000).toISOString(),
+    name: "Alien",
+    type: "Movie",
+    last_error: null,
+    error_at: null,
+  },
+  {
+    item_id: "def456",
+    imdb_id: "tt0096697",
+    image_tag: null,
+    source_etag: null,
+    updated_at: null,
+    name: "The Simpsons",
+    type: "Series",
+    last_error: "btttr.cc source returned 500",
+    error_at: "2026-12-10T08:00:00+00:00",
+  },
+  {
+    item_id: "ghi789",
+    imdb_id: null,
+    image_tag: null,
+    source_etag: null,
+    updated_at: null,
+    name: "Severance",
+    type: "Series",
+    last_error: null,
+    error_at: null,
+  },
+];
+
+function page(overrides: Partial<ItemsResponse> = {}): ItemsResponse {
+  return {
+    items: ITEMS,
+    total: ITEMS.length,
+    offset: 0,
+    limit: 50,
+    ...overrides,
+  };
+}
+
+function renderLibrary() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+  });
+  return render(
+    <QueryClientProvider client={client}>
+      <Library />
+    </QueryClientProvider>,
+  );
+}
+
+function lastQuery(): unknown {
+  return vi.mocked(getItems).mock.calls.at(-1)?.[0];
+}
+
+beforeEach(() => {
+  vi.mocked(getItems).mockResolvedValue(page());
+  vi.mocked(retryItem).mockResolvedValue({ status: "retry started" });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe("Library", () => {
+  it("renders a row per item with its type, IMDb id and state pill", async () => {
+    renderLibrary();
+
+    const alien = await screen.findByRole("row", { name: /Alien/ });
+    expect(within(alien).getByText("abc123")).toBeVisible();
+    expect(within(alien).getByText("Movie")).toBeVisible();
+    expect(within(alien).getByText("tt0068646")).toBeVisible();
+    expect(within(alien).getByText("OK")).toBeVisible();
+
+    const simpsons = screen.getByRole("row", { name: /The Simpsons/ });
+    expect(within(simpsons).getByText("Series")).toBeVisible();
+    expect(within(simpsons).getByText("Error")).toBeVisible();
+
+    const severance = screen.getByRole("row", { name: /Severance/ });
+    expect(within(severance).getByText("Pending")).toBeVisible();
+    expect(within(severance).getAllByText("—").length).toBeGreaterThan(0);
+  });
+
+  it("calls the API with q only after the search debounce", async () => {
+    // userEvent's own timers deadlock with Vitest's fake clock in this stack
+    // (verified on a bare input), so the keystroke is dispatched directly.
+    vi.useFakeTimers();
+    renderLibrary();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(getItems).toHaveBeenCalledTimes(1);
+    expect(lastQuery()).toMatchObject({ q: undefined, offset: 0 });
+
+    fireEvent.change(screen.getByLabelText("Search"), {
+      target: { value: "alien" },
+    });
+    expect(getItems).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(299);
+    });
+    expect(getItems).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(lastQuery()).toMatchObject({ q: "alien", offset: 0, limit: 50 });
+  });
+
+  it("asks for the next page's offset when paging", async () => {
+    vi.mocked(getItems).mockResolvedValue(page({ total: 120 }));
+    const user = userEvent.setup();
+    renderLibrary();
+
+    await screen.findByRole("row", { name: /Alien/ });
+    expect(screen.getByText(/Page 1 of 3/)).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Next" }));
+
+    await waitFor(() =>
+      expect(lastQuery()).toMatchObject({ offset: 50, limit: 50 })
+    );
+    expect(await screen.findByText(/Page 2 of 3/)).toBeVisible();
+  });
+
+  it("sends the state filter, resetting to the first page", async () => {
+    vi.mocked(getItems).mockResolvedValue(page({ total: 120 }));
+    const user = userEvent.setup();
+    renderLibrary();
+
+    await screen.findByRole("row", { name: /Alien/ });
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    await waitFor(() => expect(lastQuery()).toMatchObject({ offset: 50 }));
+
+    await user.selectOptions(screen.getByLabelText("State"), "error");
+
+    await waitFor(() =>
+      expect(lastQuery()).toMatchObject({ state: "error", offset: 0 })
+    );
+  });
+
+  it("sends the type filter, resetting to the first page", async () => {
+    const user = userEvent.setup();
+    renderLibrary();
+
+    await screen.findByRole("row", { name: /Alien/ });
+    await user.selectOptions(screen.getByLabelText("Type"), "Series");
+
+    await waitFor(() =>
+      expect(lastQuery()).toMatchObject({ type: "Series", offset: 0 })
+    );
+  });
+
+  it("exposes a row's error message to the accessibility tree", async () => {
+    const user = userEvent.setup();
+    renderLibrary();
+
+    const pill = await screen.findByRole("button", {
+      name: /source returned 500/i,
+    });
+    expect(pill).toHaveAttribute("aria-expanded", "false");
+
+    await user.click(pill);
+
+    expect(pill).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("btttr.cc source returned 500")).toBeVisible();
+    expect(screen.getByText(/Last attempt:/)).toBeVisible();
+  });
+
+  it("retries the right id and refetches once the retry is accepted", async () => {
+    const user = userEvent.setup();
+    renderLibrary();
+
+    await screen.findByRole("row", { name: /Alien/ });
+    expect(getItems).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole("button", { name: /retry alien/i }));
+
+    expect(retryItem).toHaveBeenCalledWith("abc123", expect.anything());
+    expect(await screen.findByText("Retrying…")).toBeVisible();
+    await waitFor(() => expect(getItems).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole("button", { name: /retrying.*alien/i }))
+      .toBeDisabled();
+  });
+
+  it("keeps the row and explains a 409 inline", async () => {
+    vi.mocked(retryItem).mockRejectedValue(
+      new ApiError(409, "run in progress"),
+    );
+    const user = userEvent.setup();
+    renderLibrary();
+
+    await screen.findByRole("row", { name: /The Simpsons/ });
+    await user.click(
+      screen.getByRole("button", { name: /retry the simpsons/i }),
+    );
+
+    expect(await screen.findByText(/a run is in progress/i)).toBeVisible();
+    expect(screen.getByRole("row", { name: /The Simpsons/ })).toBeVisible();
+    expect(screen.getByRole("button", { name: /retry the simpsons/i }))
+      .toBeEnabled();
+  });
+
+  it("disables only the row whose retry is in flight", async () => {
+    let resolve: (value: { status: string }) => void = () => {};
+    vi.mocked(retryItem).mockImplementation(
+      () =>
+        new Promise((done) => {
+          resolve = done;
+        }),
+    );
+    const user = userEvent.setup();
+    renderLibrary();
+
+    await screen.findByRole("row", { name: /Alien/ });
+    const alienRetry = screen.getByRole("button", { name: /retry alien/i });
+    const simpsonsRetry = screen.getByRole("button", {
+      name: /retry the simpsons/i,
+    });
+
+    await user.click(alienRetry);
+
+    expect(alienRetry).toBeDisabled();
+    expect(simpsonsRetry).toBeEnabled();
+
+    await act(async () => {
+      resolve({ status: "retry started" });
+    });
+    expect(alienRetry).toHaveTextContent("Retrying…");
+  });
+
+  it("renders an empty state instead of a bare table header", async () => {
+    vi.mocked(getItems).mockResolvedValue(page({ items: [], total: 0 }));
+    renderLibrary();
+
+    expect(await screen.findByText("No posters yet.")).toBeVisible();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.queryByRole("columnheader")).not.toBeInTheDocument();
+  });
+});

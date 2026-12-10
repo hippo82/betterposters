@@ -1,0 +1,492 @@
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ApiError,
+  getItems,
+  type ItemsQuery,
+  type PosterItem,
+  retryItem,
+  type RunResponse,
+} from "../api";
+import { type Column, DataTable } from "../components/DataTable";
+import { type ItemState, StatusPill } from "../components/StatusPill";
+
+const PAGE_SIZE = 50;
+const SEARCH_DEBOUNCE_MS = 300;
+const RETRY_SETTLE_MS = 1_500;
+const RETRY_TIMEOUT_MS = 10_000;
+const MISSING = "—";
+
+const FILTER_TYPES = ["Movie", "Series", "Season"] as const;
+const FILTER_STATES = ["all", "ok", "error"] as const;
+type StateFilter = (typeof FILTER_STATES)[number];
+
+const CONTROL =
+  "min-h-11 rounded-panel border border-line bg-surface text-[12px] text-ink md:min-h-8";
+const SECONDARY =
+  "inline-flex min-h-11 items-center justify-center rounded-panel border border-line bg-surface px-2.5 text-[12px] text-ink transition-colors duration-150 ease-out hover:border-accent active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 md:min-h-8";
+
+const STATE_LABELS: Record<StateFilter, string> = {
+  all: "Any state",
+  ok: "OK",
+  error: "Error",
+};
+
+const TYPE_LABELS: Record<string, string> = {
+  "": "Any type",
+  Movie: "Movie",
+  Series: "Series",
+  Season: "Season",
+};
+
+function itemState(item: PosterItem): ItemState {
+  if (item.last_error) return "error";
+  if (item.image_tag) return "ok";
+  return "pending";
+}
+
+function itemLabel(item: PosterItem): string {
+  return item.name ?? item.item_id;
+}
+
+function detailsId(item: PosterItem): string {
+  return `library-detail-${encodeURIComponent(item.item_id)}`;
+}
+
+function formatAbsolute(value: string | null | undefined): string {
+  if (!value) return MISSING;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? MISSING
+    : date.toLocaleString(undefined, {
+      dateStyle: "medium",
+      timeStyle: "short",
+    });
+}
+
+/** Compact age of a timestamp; the exact local time rides along as a tooltip. */
+function relativeTime(value: string | null | undefined): {
+  short: string;
+  full: string;
+} {
+  if (!value) return { short: MISSING, full: "Never updated" };
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return { short: MISSING, full: "Unknown timestamp" };
+  }
+  const full = formatAbsolute(value);
+  const age = Date.now() - date.getTime();
+  if (age < 60_000) return { short: "just now", full };
+  const minutes = Math.floor(age / 60_000);
+  if (minutes < 60) return { short: `${minutes}m ago`, full };
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return { short: `${hours}h ago`, full };
+  const days = Math.floor(hours / 24);
+  if (days < 7) return { short: `${days}d ago`, full };
+  const sameYear = date.getFullYear() === new Date().getFullYear();
+  return {
+    short: date.toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+      ...(sameYear ? {} : { year: "numeric" }),
+    }),
+    full,
+  };
+}
+
+function describeRetryError(error: Error): string {
+  if (error.name === "TimeoutError" || error.name === "AbortError") {
+    return `The console got no answer in ${
+      RETRY_TIMEOUT_MS / 1000
+    } seconds. Try again.`;
+  }
+  if (error instanceof ApiError) {
+    if (error.status === 409) {
+      return "A run is in progress. Retry when it finishes.";
+    }
+    if (error.status === 404) return "This item no longer exists.";
+    if (error.status === 503) return "The database is unavailable right now.";
+  }
+  return error.message || "The retry could not be started.";
+}
+
+interface RetryButtonProps {
+  itemId: string;
+  label: string;
+  onAccepted: () => void;
+}
+
+/**
+ * The per-row action. It owns its request, so one row's retry never disables
+ * another's; after a `202` the outcome only shows up in the row itself, so it
+ * stays in a "Retrying…" window while the parent refetches.
+ */
+function RetryButton({ itemId, label, onAccepted }: RetryButtonProps) {
+  const [retrying, setRetrying] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const timer = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (timer.current !== null) window.clearTimeout(timer.current);
+  }, []);
+
+  const mutation = useMutation<RunResponse, Error, void>({
+    mutationFn: () => retryItem(itemId, AbortSignal.timeout(RETRY_TIMEOUT_MS)),
+    onSuccess: () => {
+      setNotice(null);
+      setRetrying(true);
+      if (timer.current !== null) window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => {
+        setRetrying(false);
+        timer.current = null;
+      }, RETRY_SETTLE_MS);
+      onAccepted();
+    },
+    onError: (error) => {
+      setRetrying(false);
+      setNotice(describeRetryError(error));
+    },
+  });
+
+  const busy = mutation.isPending || retrying;
+
+  return (
+    <div className="flex flex-col items-end gap-1">
+      <button
+        type="button"
+        onClick={() => mutation.mutate()}
+        disabled={busy}
+        className={SECONDARY}
+      >
+        {busy ? "Retrying…" : "Retry"} <span className="sr-only">{label}</span>
+      </button>
+      {notice
+        ? (
+          <p
+            role="status"
+            className="max-w-[32ch] text-right text-[11px] text-danger"
+          >
+            {notice}
+          </p>
+        )
+        : null}
+    </div>
+  );
+}
+
+export function Library() {
+  const queryClient = useQueryClient();
+  const [search, setSearch] = useState("");
+  const [query, setQuery] = useState("");
+  const [type, setType] = useState("");
+  const [state, setState] = useState<StateFilter>("all");
+  const [offset, setOffset] = useState(0);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const secondFetch = useRef(new Map<string, number>());
+
+  useEffect(() => {
+    if (search === query) return;
+    const id = window.setTimeout(() => {
+      setQuery(search);
+      setOffset(0);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(id);
+  }, [search, query]);
+
+  useEffect(() => {
+    const timers = secondFetch.current;
+    return () => {
+      for (const timer of timers.values()) window.clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
+
+  const params: ItemsQuery = {
+    offset,
+    limit: PAGE_SIZE,
+    q: query || undefined,
+    type: type || undefined,
+    state,
+  };
+
+  const itemsQuery = useQuery({
+    queryKey: ["items", params],
+    queryFn: ({ signal }) => getItems(params, signal),
+    placeholderData: keepPreviousData,
+  });
+
+  const onRetryAccepted = useCallback(
+    (itemId: string) => {
+      void queryClient.invalidateQueries({ queryKey: ["items"] });
+      const previous = secondFetch.current.get(itemId);
+      if (previous !== undefined) window.clearTimeout(previous);
+      const timer = window.setTimeout(() => {
+        secondFetch.current.delete(itemId);
+        void queryClient.invalidateQueries({ queryKey: ["items"] });
+      }, RETRY_SETTLE_MS);
+      secondFetch.current.set(itemId, timer);
+    },
+    [queryClient],
+  );
+
+  const hasFilters = query !== "" || type !== "" || state !== "all";
+
+  function resetPaging() {
+    setOffset(0);
+    setExpandedId(null);
+  }
+
+  function clearFilters() {
+    setSearch("");
+    setQuery("");
+    setType("");
+    setState("all");
+    resetPaging();
+  }
+
+  const columns: Column<PosterItem>[] = [
+    {
+      id: "name",
+      header: "Name",
+      cell: (item) => (
+        <div className="max-w-[38ch]">
+          <p className="truncate" title={item.name ?? undefined}>
+            {item.name ?? MISSING}
+          </p>
+          <p
+            className="truncate font-mono text-[11px] text-muted"
+            title={item.item_id}
+          >
+            {item.item_id}
+          </p>
+        </div>
+      ),
+    },
+    {
+      id: "type",
+      header: "Type",
+      className: "whitespace-nowrap",
+      cell: (item) => item.type ?? MISSING,
+    },
+    {
+      id: "imdb",
+      header: "IMDb",
+      className: "whitespace-nowrap",
+      cell: (item) => (
+        <span className="font-mono text-[12px]">{item.imdb_id ?? MISSING}</span>
+      ),
+    },
+    {
+      id: "updated",
+      header: "Updated",
+      className: "whitespace-nowrap",
+      cell: (item) => {
+        const updated = relativeTime(item.updated_at);
+        return <span title={updated.full}>{updated.short}</span>;
+      },
+    },
+    {
+      id: "state",
+      header: "State",
+      className: "whitespace-nowrap",
+      cell: (item) => {
+        const expanded = expandedId === item.item_id;
+        return (
+          <StatusPill
+            state={itemState(item)}
+            error={item.last_error}
+            expanded={expanded}
+            controls={detailsId(item)}
+            onToggle={item.last_error
+              ? () => setExpandedId(expanded ? null : item.item_id)
+              : undefined}
+          />
+        );
+      },
+    },
+    {
+      id: "actions",
+      header: "Actions",
+      className: "text-right",
+      cell: (item) => (
+        <RetryButton
+          itemId={item.item_id}
+          label={itemLabel(item)}
+          onAccepted={() => onRetryAccepted(item.item_id)}
+        />
+      ),
+    },
+  ];
+
+  const data = itemsQuery.data;
+  const total = data?.total ?? 0;
+  const page = Math.floor(offset / PAGE_SIZE) + 1;
+  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
+  return (
+    <div className="mt-4">
+      <div className="flex flex-wrap items-end gap-3">
+        <label
+          htmlFor="library-search"
+          className="flex flex-col gap-1 text-[11px] text-muted"
+        >
+          Search
+          <input
+            id="library-search"
+            type="search"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            placeholder="Name"
+            className={`${CONTROL} w-full px-2.5 placeholder:text-muted sm:w-64`}
+          />
+        </label>
+
+        <label
+          htmlFor="library-type"
+          className="flex flex-col gap-1 text-[11px] text-muted"
+        >
+          Type
+          <select
+            id="library-type"
+            value={type}
+            onChange={(event) => {
+              setType(event.target.value);
+              resetPaging();
+            }}
+            className={`${CONTROL} px-2`}
+          >
+            {["", ...FILTER_TYPES].map((value) => (
+              <option key={value || "any"} value={value}>
+                {TYPE_LABELS[value] ?? value}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label
+          htmlFor="library-state"
+          className="flex flex-col gap-1 text-[11px] text-muted"
+        >
+          State
+          <select
+            id="library-state"
+            value={state}
+            onChange={(event) => {
+              setState(event.target.value as StateFilter);
+              resetPaging();
+            }}
+            className={`${CONTROL} px-2`}
+          >
+            {FILTER_STATES.map((value) => (
+              <option key={value} value={value}>
+                {STATE_LABELS[value]}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        {hasFilters
+          ? (
+            <button type="button" onClick={clearFilters} className={SECONDARY}>
+              Clear filters
+            </button>
+          )
+          : null}
+      </div>
+
+      {itemsQuery.isError
+        ? (
+          <p
+            role="alert"
+            className="mt-4 rounded-panel border border-danger/40 bg-surface p-3 text-[12px] text-danger"
+          >
+            Could not load the library. {itemsQuery.error.message}
+          </p>
+        )
+        : null}
+
+      <div className="mt-3">
+        {itemsQuery.isLoading
+          ? (
+            <p role="status" className="text-[13px] text-muted">
+              Loading items…
+            </p>
+          )
+          : data && data.items.length === 0
+          ? (
+            <div
+              role="status"
+              className="rounded-panel border border-line bg-surface p-6 text-center"
+            >
+              <p className="text-[13px]">
+                {hasFilters
+                  ? "No posters match these filters."
+                  : "No posters yet."}
+              </p>
+              <p className="mt-1 text-[12px] text-muted">
+                {hasFilters
+                  ? "Clear the search or the filters to see the whole library."
+                  : "Run a refresh first; items whose fetch failed stay listed here so they can be retried."}
+              </p>
+            </div>
+          )
+          : data
+          ? (
+            <DataTable
+              label="Poster items"
+              columns={columns}
+              rows={data.items}
+              rowId={(item) => item.item_id}
+              detailsId={detailsId}
+              details={(item) =>
+                item.last_error && expandedId === item.item_id
+                  ? (
+                    <div className="flex flex-col gap-0.5">
+                      <p className="text-danger">{item.last_error}</p>
+                      <p>
+                        Last attempt: {formatAbsolute(item.error_at)}
+                      </p>
+                    </div>
+                  )
+                  : null}
+            />
+          )
+          : null}
+      </div>
+
+      {data && total > 0
+        ? (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted">
+            <p>
+              {total} {total === 1 ? "item" : "items"} · Page {page} of{" "}
+              {pageCount}
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+                disabled={offset === 0 || itemsQuery.isFetching}
+                className={SECONDARY}
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                onClick={() => setOffset(offset + PAGE_SIZE)}
+                disabled={offset + PAGE_SIZE >= total || itemsQuery.isFetching}
+                className={SECONDARY}
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )
+        : null}
+    </div>
+  );
+}

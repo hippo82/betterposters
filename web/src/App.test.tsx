@@ -22,17 +22,30 @@ function renderApp() {
   );
 }
 
-beforeEach(() => {
+const ITEMS_PAYLOAD = { items: [], total: 0, offset: 0, limit: 50 };
+
+function stubFetch() {
   vi.stubGlobal(
     "fetch",
     vi.fn(
-      async () =>
-        new Response(JSON.stringify(STATUS_PAYLOAD), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        }),
+      async (input: RequestInfo | URL) =>
+        new Response(
+          JSON.stringify(
+            String(input).startsWith("/api/items")
+              ? ITEMS_PAYLOAD
+              : STATUS_PAYLOAD,
+          ),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
     ),
   );
+}
+
+beforeEach(() => {
+  stubFetch();
 });
 
 afterEach(() => {

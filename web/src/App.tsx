@@ -3,6 +3,7 @@ import { Activity, Clapperboard, Database, ScrollText } from "lucide-react";
 import { getStatus } from "./api";
 import { usePolling } from "./hooks/usePolling";
 import { Dashboard } from "./views/Dashboard";
+import { Library } from "./views/Library";
 
 const STATUS_POLL_MS = 15_000;
 
@@ -141,7 +142,7 @@ export function App() {
           </div>
         </nav>
 
-        <main className="min-h-0 overflow-auto">
+        <main className="min-h-0 min-w-0 overflow-auto">
           {TABS.map((entry) => {
             const selected = entry.id === active;
             return (
@@ -156,7 +157,8 @@ export function App() {
               >
                 <h1 className="text-[15px] font-semibold">{entry.label}</h1>
                 {selected && entry.id === "dashboard" && <Dashboard />}
-                {selected && entry.id !== "dashboard" && (
+                {selected && entry.id === "library" && <Library />}
+                {selected && entry.id === "logs" && (
                   <>
                     <p className="mt-2 max-w-[65ch] text-[13px] text-muted">
                       {entry.blurb}
