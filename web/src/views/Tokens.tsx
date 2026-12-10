@@ -221,7 +221,7 @@ export function Tokens() {
         token.revoked_at
           ? (
             <span
-              className="rounded-panel border border-line px-1.5 py-0.5 text-[11px] text-muted"
+              className="rounded-panel border border-line-subtle px-1.5 py-0.5 text-[11px] text-muted"
               title={`Revoked ${formatMoment(token.revoked_at)}`}
             >
               Revoked
@@ -322,7 +322,7 @@ export function Tokens() {
             <p className="mt-1 text-[11px] text-muted">
               {created.name} · created {formatMoment(created.created_at)}
             </p>
-            <pre className="mt-2 overflow-x-auto rounded-panel border border-line bg-canvas px-2.5 py-2 font-mono text-[12px]">
+            <pre className="mt-2 overflow-x-auto rounded-panel border border-line-subtle bg-canvas px-2.5 py-2 font-mono text-[12px]">
               <code>{created.token}</code>
             </pre>
             <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -379,7 +379,7 @@ export function Tokens() {
           ? (
             <div
               role="status"
-              className="rounded-panel border border-line bg-surface p-6 text-center"
+              className="rounded-panel border border-line-subtle bg-surface p-6 text-center"
             >
               <p className="text-[13px]">No API keys yet.</p>
               <p className="mt-1 text-[12px] text-muted">

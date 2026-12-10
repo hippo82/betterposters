@@ -4,7 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import {
   ApiError,
   getItems,
@@ -38,6 +38,10 @@ const STATE_LABELS: Record<StateFilter, string> = {
   error: "Error",
 };
 
+/** Why a row with no IMDb id has nothing to retry; shown on its Retry button. */
+const NO_IMDB_RETRY_REASON =
+  "No IMDb id: there is no source to fetch a poster from, so a retry cannot succeed.";
+
 const TYPE_LABELS: Record<string, string> = {
   "": "Any type",
   Movie: "Movie",
@@ -47,6 +51,7 @@ const TYPE_LABELS: Record<string, string> = {
 
 function itemState(item: PosterItem): ItemState {
   if (item.last_error) return "error";
+  if (!item.imdb_id) return "no-imdb";
   if (item.image_tag) return "ok";
   return "pending";
 }
@@ -71,7 +76,7 @@ function Cover({ item }: { item: PosterItem }) {
       <span
         data-testid="cover-fallback"
         aria-hidden="true"
-        className="block h-[60px] w-[40px] rounded-panel border border-line bg-canvas"
+        className="block h-[60px] w-[40px] rounded-panel border border-line-subtle bg-canvas"
       />
     );
   }
@@ -85,7 +90,7 @@ function Cover({ item }: { item: PosterItem }) {
       decoding="async"
       data-testid="cover-image"
       onError={() => setFailed(true)}
-      className="h-[60px] w-[40px] rounded-panel border border-line bg-canvas object-cover"
+      className="h-[60px] w-[40px] rounded-panel border border-line-subtle bg-canvas object-cover"
     />
   );
 }
@@ -178,6 +183,8 @@ interface RetryButtonProps {
   label: string;
   /** True while the parent is polling this row towards its new state. */
   retrying: boolean;
+  /** Why this row can never be retried; a value disables the button. */
+  blockedReason?: string;
   onAccepted: () => void;
 }
 
@@ -185,14 +192,20 @@ interface RetryButtonProps {
  * The per-row action. It owns its request, so one row's retry never disables
  * another's. The "Retrying…" state is the parent's: a `202` only means the
  * work was queued, so the row stays busy until the table actually changes.
+ *
+ * A row with nothing to fetch (no IMDb id) keeps the button, disabled and
+ * explained, rather than hiding it: the row stays comparable with its
+ * neighbours and the reason is in the page instead of in a log.
  */
 function RetryButton({
   itemId,
   label,
   retrying,
+  blockedReason,
   onAccepted,
 }: RetryButtonProps) {
   const [notice, setNotice] = useState<string | null>(null);
+  const reasonId = useId();
 
   const mutation = useMutation<RunResponse, Error, void>({
     mutationFn: () => retryItem(itemId, AbortSignal.timeout(RETRY_TIMEOUT_MS)),
@@ -203,6 +216,7 @@ function RetryButton({
     onError: (error) => setNotice(describeRetryError(error)),
   });
 
+  const blocked = blockedReason !== undefined;
   const busy = mutation.isPending || retrying;
 
   return (
@@ -213,11 +227,16 @@ function RetryButton({
           setNotice(null);
           mutation.mutate();
         }}
-        disabled={busy}
+        disabled={busy || blocked}
+        title={blockedReason}
+        aria-describedby={blocked ? reasonId : undefined}
         className={SECONDARY}
       >
         {busy ? "Retrying…" : "Retry"} <span className="sr-only">{label}</span>
       </button>
+      {blocked
+        ? <span id={reasonId} className="sr-only">{blockedReason}</span>
+        : null}
       {notice
         ? (
           <p
@@ -389,7 +408,7 @@ export function Library() {
           {item.imdb_id && repeatedImdb.has(item.imdb_id)
             ? (
               <span
-                className="rounded-panel border border-line px-1.5 py-0.5 text-[11px] text-muted"
+                className="rounded-panel border border-line-subtle px-1.5 py-0.5 text-[11px] text-muted"
                 title="Another item on this page has the same IMDb id"
               >
                 same IMDb
@@ -436,6 +455,7 @@ export function Library() {
           itemId={item.item_id}
           label={itemLabel(item)}
           retrying={Boolean(watches[item.item_id])}
+          blockedReason={item.imdb_id ? undefined : NO_IMDB_RETRY_REASON}
           onAccepted={() => onRetryAccepted(item)}
         />
       ),
@@ -539,7 +559,7 @@ export function Library() {
           ? (
             <div
               role="status"
-              className="rounded-panel border border-line bg-surface p-6 text-center"
+              className="rounded-panel border border-line-subtle bg-surface p-6 text-center"
             >
               <p className="text-[13px]">
                 {hasFilters

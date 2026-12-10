@@ -87,6 +87,11 @@ describe("Settings", () => {
 
     expect(screen.getByLabelText("Interval (minutes)")).toHaveValue(15);
     expect(screen.getByLabelText("Check workers")).toHaveValue(8);
+    // The Run section states when a changed interval takes effect.
+    expect(screen.getByText(/changed interval applies from the next cycle/i))
+      .toBeVisible();
+    expect(screen.getByText(/restarting the app runs one cycle right away/i))
+      .toBeVisible();
     expect(screen.getByLabelText("Refresh requests per client"))
       .toHaveValue(5);
     expect(screen.getByLabelText("Lockout (minutes)")).toHaveValue(10);
@@ -143,6 +148,69 @@ describe("Settings", () => {
     expect(body).toEqual({ poster_lang: "pl" });
     expect(body).not.toHaveProperty("jellyfin_api_key");
     expect(await screen.findByText("Saved")).toBeVisible();
+  });
+
+  it("clears a key it just saved so the form goes clean", async () => {
+    const user = userEvent.setup();
+    const UNSET = { ...SAVED, jellyfin_api_key_set: false };
+    vi.mocked(getSettings).mockResolvedValue(UNSET);
+    vi.mocked(patchSettings).mockResolvedValue({
+      ...UNSET,
+      jellyfin_url: "http://elsewhere:8096",
+      jellyfin_api_key_set: true,
+      revision: 4,
+    });
+    renderSettings();
+
+    const url = await screen.findByLabelText("Server URL");
+    await user.clear(url);
+    await user.type(url, "http://elsewhere:8096");
+    const key = screen.getByLabelText("API key");
+    expect(key).toBeEnabled();
+    await user.type(key, "s3cret");
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    expect(patchSettings).toHaveBeenCalledWith({
+      jellyfin_url: "http://elsewhere:8096",
+      jellyfin_api_key: "s3cret",
+    });
+    // The key did its job: the plaintext goes, and with it the only reason the
+    // form would stay dirty.
+    expect(await screen.findByText("Saved")).toBeVisible();
+    expect(screen.queryByText(/later edits are still unsaved/i))
+      .not.toBeInTheDocument();
+    expect(key).toHaveValue("");
+    expect(key).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Reset" })).toBeDisabled();
+  });
+
+  it("closes the replace toggle and the form after a saved rotation", async () => {
+    const user = userEvent.setup();
+    vi.mocked(patchSettings).mockResolvedValue({
+      ...SAVED,
+      jellyfin_api_key_set: true,
+      revision: 4,
+    });
+    renderSettings();
+
+    await screen.findByLabelText("Server URL");
+    await user.click(screen.getByRole("button", { name: "Replace key" }));
+    const key = screen.getByLabelText("API key");
+    expect(key).toBeEnabled();
+    await user.type(key, "rotated-secret");
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    expect(patchSettings).toHaveBeenCalledWith({
+      jellyfin_api_key: "rotated-secret",
+    });
+    expect(await screen.findByText("Saved")).toBeVisible();
+    expect(key).toHaveValue("");
+    expect(key).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Replace key" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
   });
 
   it("keeps edits typed while the save is in flight and says so", async () => {

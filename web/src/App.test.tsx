@@ -25,6 +25,7 @@ function renderApp() {
 const ITEMS_PAYLOAD = { items: [], total: 0, offset: 0, limit: 50 };
 
 const INFO_PAYLOAD = {
+  api_enabled: true,
   public_api_url: "http://127.0.0.1:9123",
   gui_url: "http://127.0.0.1:8081",
   gui_version: "dev",

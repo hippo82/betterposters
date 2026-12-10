@@ -186,8 +186,14 @@ export interface BackupEntry {
   created_at: string;
 }
 
-/** The public API's addresses and the `curl` strings `GET /api/info` builds. */
+/** The public API's addresses and the `curl` strings `GET /api/info` builds.
+ *
+ * `api_enabled` is false when the deployment has no `API_PORT`: the API is then
+ * not listening, and the addresses and examples below would describe a dead
+ * endpoint.
+ */
 export interface ApiInfo {
+  api_enabled: boolean;
   public_api_url: string;
   gui_url: string;
   gui_version: string;

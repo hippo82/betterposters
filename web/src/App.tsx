@@ -114,7 +114,7 @@ export function App() {
 
   return (
     <div className="grid h-dvh grid-rows-[auto_1fr] bg-canvas text-ink">
-      <header className="flex h-11 items-center justify-between gap-4 border-b border-line px-3">
+      <header className="flex h-11 items-center justify-between gap-4 border-b border-line-subtle px-3">
         <div className="flex items-center gap-2">
           <Clapperboard aria-hidden="true" className="size-4 text-accent" />
           <span className="text-[13px] font-semibold tracking-[-0.01em]">
@@ -133,7 +133,7 @@ export function App() {
       <div className="grid min-h-0 grid-cols-1 grid-rows-[auto_1fr] md:grid-cols-[var(--rail-width)_1fr] md:grid-rows-1">
         <nav
           aria-label="Views"
-          className="border-b border-line p-2 md:border-r md:border-b-0"
+          className="border-b border-line-subtle p-2 md:border-r md:border-b-0"
         >
           <div
             role="tablist"

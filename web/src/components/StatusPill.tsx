@@ -1,13 +1,15 @@
 import { ChevronDown } from "lucide-react";
 
-/** The three states a poster row can be in. */
-export type ItemState = "ok" | "error" | "pending";
+/** The states a poster row can be in. `no-imdb` is the dead end: without an
+ * IMDb id there is no source to fetch from, so nothing can ever move it. */
+export type ItemState = "ok" | "error" | "pending" | "no-imdb";
 
 const STYLES: Record<ItemState, { label: string; text: string; dot: string }> =
   {
     ok: { label: "OK", text: "text-ok", dot: "bg-ok" },
     error: { label: "Error", text: "text-danger", dot: "bg-danger" },
     pending: { label: "Pending", text: "text-muted", dot: "bg-muted" },
+    "no-imdb": { label: "no IMDb id", text: "text-muted", dot: "bg-muted" },
   };
 
 interface StatusPillProps {
@@ -55,7 +57,7 @@ export function StatusPill({
     </>
   );
   const className =
-    `inline-flex min-h-[24px] items-center gap-1.5 rounded-full border border-line bg-surface px-2 text-[11px] ${style.text}`;
+    `inline-flex min-h-[24px] items-center gap-1.5 rounded-full border border-line-subtle bg-surface px-2 text-[11px] ${style.text}`;
 
   if (!showsError) {
     return <span className={className}>{content}</span>;

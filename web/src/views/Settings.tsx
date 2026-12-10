@@ -446,14 +446,24 @@ export function Settings() {
 
   const save = useMutation<SettingsSnapshot, Error, SettingsPatch>({
     mutationFn: (body) => patchSettings(body),
-    onSuccess: (updated) => {
+    onSuccess: (updated, sent) => {
       appliedRevision.current = updated.revision;
       queryClient.setQueryData(["settings"], updated);
+      // A key that was sent and is still exactly the draft has done its job:
+      // keeping it would leave plaintext in the DOM and the form permanently
+      // dirty, so it is blanked before the leftovers are computed. A different
+      // key typed while the PATCH was open is a real unsaved edit and survives.
+      const keySent = sent.jellyfin_api_key;
+      const keyHandled = form !== null && keySent !== undefined &&
+        form.jellyfin_api_key.trim() === keySent;
+      const draft = form && keyHandled
+        ? { ...form, jellyfin_api_key: "" }
+        : form;
       // Only the fields that still hold what was sent take the stored value;
       // anything typed while the PATCH was in flight keeps its draft and stays
       // dirty, so "Saved" is never a claim about edits it did not send.
-      const leftover = form ? diff(form, updated) : {};
-      setForm(form ? rebaseForm(updated, form, leftover) : toForm(updated));
+      const leftover = draft ? diff(draft, updated) : {};
+      setForm(draft ? rebaseForm(updated, draft, leftover) : toForm(updated));
       setErrors({});
       if (leftover.jellyfin_api_key === undefined) setReplacingKey(false);
       setNotice({
@@ -705,7 +715,7 @@ export function Settings() {
       <Section
         id="settings-run"
         title="Run"
-        description="How often the library is checked and how much of it at once."
+        description="How often the library is checked and how much of it at once. A changed interval applies from the next cycle; restarting the app runs one cycle right away."
       >
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <TextField
@@ -793,7 +803,7 @@ export function Settings() {
         </div>
       </Section>
 
-      <div className="sticky bottom-0 z-10 -mx-4 mt-6 flex flex-wrap items-center gap-3 border-t border-line bg-canvas px-4 py-3 md:-mx-6 md:px-6">
+      <div className="sticky bottom-0 z-10 -mx-4 mt-6 flex flex-wrap items-center gap-3 border-t border-line-subtle bg-canvas px-4 py-3 md:-mx-6 md:px-6">
         <button
           type="submit"
           disabled={!dirty || save.isPending}

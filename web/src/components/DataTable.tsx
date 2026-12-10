@@ -33,7 +33,7 @@ export function DataTable<T>({
   detailsId,
 }: DataTableProps<T>) {
   return (
-    <div className="relative overflow-x-auto rounded-panel border border-line">
+    <div className="relative overflow-x-auto rounded-panel border border-line-subtle">
       <table className="w-full border-collapse text-left text-[13px]">
         <caption className="sr-only">{label}</caption>
         <thead>
@@ -55,7 +55,7 @@ export function DataTable<T>({
             const detail = details?.(row) ?? null;
             return (
               <Fragment key={key}>
-                <tr className="border-t border-line align-top">
+                <tr className="border-t border-line-subtle align-top">
                   {columns.map((column) => (
                     <td
                       key={column.id}
@@ -69,7 +69,7 @@ export function DataTable<T>({
                   ? (
                     <tr
                       id={detailsId?.(row)}
-                      className="border-t border-line bg-surface/40"
+                      className="border-t border-line-subtle bg-surface/40"
                     >
                       <td
                         colSpan={columns.length}

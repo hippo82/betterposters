@@ -110,8 +110,33 @@ describe("Library", () => {
     expect(within(simpsons).getByText("Error")).toBeVisible();
 
     const severance = screen.getByRole("row", { name: /Severance/ });
-    expect(within(severance).getByText("Pending")).toBeVisible();
+    expect(within(severance).getByText("no IMDb id")).toBeVisible();
     expect(within(severance).getAllByText("—").length).toBeGreaterThan(0);
+  });
+
+  it("gives a row without an IMDb id its own state and a disabled Retry", async () => {
+    const user = userEvent.setup();
+    renderLibrary();
+
+    const severance = await screen.findByRole("row", { name: /Severance/ });
+    const pill = within(severance).getByText("no IMDb id");
+    expect(pill).toBeVisible();
+    // Muted, and no error disclosure: there is no message to reveal.
+    expect(pill.parentElement).toHaveClass("text-muted");
+    expect(within(severance).queryByRole("button", { name: /no imdb/i }))
+      .not.toBeInTheDocument();
+
+    const retry = within(severance).getByRole("button", {
+      name: /retry severance/i,
+    });
+    expect(retry).toBeDisabled();
+    expect(retry).toHaveAttribute(
+      "title",
+      "No IMDb id: there is no source to fetch a poster from, so a retry cannot succeed.",
+    );
+
+    await user.click(retry);
+    expect(retryItem).not.toHaveBeenCalled();
   });
 
   it("shows the proxied Jellyfin cover and blanks it when it fails", async () => {

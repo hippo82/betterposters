@@ -68,6 +68,9 @@ describe("Backups", () => {
 
     const second = screen.getByRole("row", { name: /20261101-000000/ });
     expect(within(second).getByText("4.0 KiB")).toBeVisible();
+    expect(
+      screen.getByText(/newest five are kept; older snapshots are deleted/i),
+    ).toBeVisible();
   });
 
   it("refetches after a 201 so a pruned row cannot linger", async () => {
@@ -193,6 +196,12 @@ describe("Backups", () => {
 
     expect(await screen.findByText("No backups yet.")).toBeVisible();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    // Retention holds for an empty directory too: it is what the next create
+    // will do, not a description of the current list.
+    expect(
+      within(await screen.findByRole("status"))
+        .getByText(/newest five are kept/i),
+    ).toBeVisible();
   });
 
   it("explains a failed list instead of showing an empty one", async () => {

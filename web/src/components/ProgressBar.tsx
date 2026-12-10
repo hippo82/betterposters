@@ -27,7 +27,7 @@ export function ProgressBar({ progress }: { progress: Partial<Progress> }) {
   const now = Math.min(processed, max);
 
   return (
-    <div className="rounded-panel border border-line bg-surface p-3">
+    <div className="rounded-panel border border-line-subtle bg-surface p-3">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <p className="text-[12px] font-medium">{phase}</p>
         <p className="text-[12px] text-muted">

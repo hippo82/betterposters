@@ -69,7 +69,7 @@ export function PosterPreview({ options }: { options: PreviewOptions }) {
 
   return (
     <figure className="m-0 w-[160px]">
-      <div className="relative h-[240px] w-[160px] overflow-hidden rounded-panel border border-line bg-surface">
+      <div className="relative h-[240px] w-[160px] overflow-hidden rounded-panel border border-line-subtle bg-surface">
         {target !== null && !failed
           ? (
             <img

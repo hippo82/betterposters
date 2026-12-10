@@ -19,7 +19,7 @@ function flag(value: boolean | null | undefined): string {
 
 function Row({ label, value }: { label: string; value: string }) {
   return (
-    <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 border-b border-line/60 py-1">
+    <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 border-b border-line-subtle py-1">
       <dt className="min-w-40 text-muted">{label}</dt>
       <dd className="text-ink">{value}</dd>
     </div>

@@ -3,7 +3,13 @@
 :root {
   --bg: #0a0a0b;
   --panel: #121214;
-  --border: #26262b;
+  /* Boundaries of inputs, selects and buttons: 3.76:1 on --bg and 3.55:1 on
+     --panel, so the WCAG 1.4.11 floor of 3:1 holds on either surface. Chosen
+     as the quietest grey that clears it, to keep the table from shouting. */
+  --border: #6b6b75;
+  /* Decorative separators only - table rules, chrome edges, container
+     outlines; 1.31:1, which 1.4.11 does not cover. */
+  --border-subtle: #26262b;
   --text: #e6e6e9;
   --muted: #8b8b94;
   --accent: #3b82f6;
@@ -26,6 +32,7 @@
   --color-canvas: var(--bg);
   --color-surface: var(--panel);
   --color-line: var(--border);
+  --color-line-subtle: var(--border-subtle);
   --color-ink: var(--text);
   --color-muted: var(--muted);
   --color-accent: var(--accent);
@@ -64,7 +71,7 @@
   ::after,
   ::backdrop,
   ::file-selector-button {
-    border-color: var(--border);
+    border-color: var(--border-subtle);
   }
 
   :focus-visible {

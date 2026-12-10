@@ -11,6 +11,7 @@ vi.mock("../api", async (importOriginal) => {
 });
 
 const INFO: Info = {
+  api_enabled: true,
   public_api_url: "https://posters.example/api",
   gui_url: "https://posters.example",
   gui_version: "2026-12-10",
@@ -55,6 +56,7 @@ describe("ApiInfo", () => {
     }
     expect(screen.getByText(/create one in the/i)).toBeVisible();
     expect(screen.getByText("<token>")).toBeVisible();
+    expect(screen.queryByText(/API is disabled/i)).not.toBeInTheDocument();
   });
 
   it("copies the exact command that belongs to the clicked button", async () => {
@@ -86,6 +88,32 @@ describe("ApiInfo", () => {
 
     expect(await screen.findByText("Could not copy")).toBeVisible();
     expect(await screen.findByText("Copy failed")).toBeVisible();
+  });
+
+  it("says the API is off instead of printing an address it does not serve", async () => {
+    vi.mocked(getInfo).mockResolvedValue({
+      ...INFO,
+      api_enabled: false,
+      public_api_url: "https://posters.example",
+    });
+    renderInfo();
+
+    expect(
+      await screen.findByText(
+        "The API is disabled — set API_PORT and restart.",
+      ),
+    ).toBeVisible();
+    // No address, no examples, no copy buttons: nothing here would work.
+    expect(screen.queryByText("https://posters.example/api"))
+      .not.toBeInTheDocument();
+    expect(screen.queryByText(/curl -s/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "curl examples" }))
+      .not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /copy .* example/i }))
+      .not.toBeInTheDocument();
+    // The console's own address is still true and still shown.
+    expect(screen.getByText("https://posters.example")).toBeVisible();
+    expect(screen.getByText("2026-12-10")).toBeVisible();
   });
 
   it("explains a failed read instead of showing blank fields", async () => {

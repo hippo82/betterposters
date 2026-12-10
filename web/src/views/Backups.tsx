@@ -18,6 +18,10 @@ const SECONDARY =
 
 const UNITS = ["KiB", "MiB", "GiB", "TiB"] as const;
 
+/** Mirrors `backup.RETENTION` in the server: a create prunes past this count. */
+const RETENTION_HINT =
+  "The newest five are kept; older snapshots are deleted when a new one is made.";
+
 /** Binary units; a snapshot is a database file, so 1024 is the right divisor. */
 function formatBytes(size: number): string {
   if (!Number.isFinite(size) || size < 0) return "—";
@@ -204,8 +208,8 @@ export function Backups() {
           {create.isPending ? "Creating…" : "Create backup"}
         </button>
         <p className="text-[12px] text-muted">
-          A snapshot of the database, kept next to it. Restoring one is a file
-          copy; the console never deletes them.
+          A snapshot of the database, kept next to it; restoring one is a file
+          copy. {RETENTION_HINT}
         </p>
       </div>
 
@@ -258,12 +262,13 @@ export function Backups() {
           ? (
             <div
               role="status"
-              className="rounded-panel border border-line bg-surface p-6 text-center"
+              className="rounded-panel border border-line-subtle bg-surface p-6 text-center"
             >
               <p className="text-[13px]">No backups yet.</p>
               <p className="mt-1 text-[12px] text-muted">
                 Create one above before changing the database.
               </p>
+              <p className="mt-1 text-[12px] text-muted">{RETENTION_HINT}</p>
             </div>
           )
           : (
