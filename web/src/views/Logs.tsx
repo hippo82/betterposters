@@ -209,29 +209,25 @@ function LogTail({ level, autoscroll, onAutoscrollChange }: LogTailProps) {
     const firstReport = firstReportRef.current;
 
     // A restart the polls never observed: the epoch changed, ids start at 1
-    // again and the cursor addresses a ring that no longer exists. Keeping it
-    // would freeze the tail, because no new id ever exceeds the dead one.
+    // again and the cursor addresses a ring that no longer exists. A page
+    // fetched with that cursor is unusable too - `id > dead cursor` either
+    // hides the new process's first lines or filters them all out, and its
+    // `dropped` flag was computed against a foreign id space. Drop the tail
+    // and the page, and re-read the ring from the beginning.
     if (
       lostServerRef.current === false &&
       cursorRef.current.epoch !== null &&
       report.epoch !== cursorRef.current.epoch
     ) {
-      firstReportRef.current = false;
-      const lines = report.entries.slice(-MAX_LINES);
-      // The page is consumed, so reading continues after it. An empty page
-      // means the request still carried the dead cursor and filtered the new
-      // process's lines away, so fall back to the new ring's oldest id.
-      cursorRef.current = {
-        epoch: report.epoch,
-        after: lines.length > 0 ? report.next_after : (report.oldest_id ?? 0),
-      };
-      setTail({
-        lines,
-        pending: 0,
-        dropped: report.dropped,
-        limited: report.limited,
-      });
-      if (lines.length === 0) setGeneration((value) => value + 1);
+      // No `after`: the server answers with the whole retained window and its
+      // own, honest `dropped`. Never `oldest_id` here - the server selects
+      // `id > after`, so it would skip the oldest retained line.
+      cursorRef.current = { epoch: report.epoch, after: null };
+      // The re-read page is a baseline, not a backlog: a restart is not "N new
+      // lines arrived while you were reading".
+      firstReportRef.current = true;
+      setTail(EMPTY_TAIL);
+      setGeneration((value) => value + 1);
       return;
     }
 

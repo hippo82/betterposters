@@ -47,6 +47,38 @@ function report(overrides: Partial<LogsResponse> = {}): LogsResponse {
   };
 }
 
+/**
+ * A stand-in for `/api/logs` that obeys logbuf's selection rule
+ * (`id > after`, `dropped` measured against the ring's oldest id), so a mock
+ * cannot answer with a page the real server would never produce.
+ */
+function fakeServer(initial: LogEntry[]): {
+  restart: (entries: LogEntry[]) => void;
+  afters: () => (number | undefined)[];
+} {
+  let epoch = "epoch-a";
+  let ring = initial;
+  vi.mocked(getLogs).mockImplementation(async (query = {}) => {
+    const after = query.after ?? 0;
+    const entries = ring.filter((log) => log.id > after);
+    const oldest = ring.at(0)?.id ?? null;
+    return report({
+      entries,
+      epoch,
+      dropped: oldest !== null && after < oldest - 1,
+      next_after: entries.at(-1)?.id ?? after,
+      oldest_id: oldest,
+    });
+  });
+  return {
+    restart(entries) {
+      epoch = "epoch-b";
+      ring = entries;
+    },
+    afters: () => vi.mocked(getLogs).mock.calls.map((call) => call[0]?.after),
+  };
+}
+
 function lineAt(lines: HTMLElement[], index: number): HTMLElement {
   const line = lines[index];
   if (!line) throw new Error(`no log line at index ${index}`);
@@ -281,73 +313,81 @@ describe("Logs", () => {
     expect(lastQuery()?.after).toBe(600);
   });
 
-  it("starts a new tail when the epoch changes, so an unseen restart cannot freeze it", async () => {
+  it("discards a page fetched with the dead cursor and re-reads the new ring from its first line", async () => {
     vi.useFakeTimers();
-    vi.mocked(getLogs)
-      .mockResolvedValueOnce(report({
-        entries: [entry(1), entry(2), entry(3)],
-        epoch: "epoch-a",
-      }))
-      .mockResolvedValue(report({
-        entries: [
-          entry(1, { message: "after restart 1" }),
-          entry(2, { message: "after restart 2" }),
-        ],
-        epoch: "epoch-b",
-      }));
+    const server = fakeServer([entry(1), entry(2), entry(3)]);
 
     renderLogs();
     await advance(0);
     expect(screen.getAllByTestId("log-line")).toHaveLength(3);
 
+    server.restart([
+      entry(1, { message: "new process first" }),
+      entry(2, { message: "B 2" }),
+      entry(3, { message: "B 3" }),
+      entry(4, { message: "B 4" }),
+      entry(5, { message: "B 5" }),
+    ]);
     await advance(2_000);
 
-    expect(lastQuery()?.after).toBe(3);
-    // The old process's ids are meaningless now: 1 and 2 must not be skipped
-    // as "not newer" than the cursor at 3.
+    // The request carried after=3, so the server could only answer 4-5;
+    // keeping that page would silently lose the new process's first lines.
+    expect(server.afters()).toEqual([undefined, 3, undefined]);
+    const lines = screen.getAllByTestId("log-line");
+    expect(lines).toHaveLength(5);
+    expect(within(lineAt(lines, 0)).getByText("new process first"))
+      .toBeVisible();
+    expect(screen.queryByText("line 1")).not.toBeInTheDocument();
+
+    await advance(2_000);
+    expect(lastQuery()?.after).toBe(5);
+  });
+
+  it("re-reads without a cursor when the dead one hides the whole new ring", async () => {
+    vi.useFakeTimers();
+    const server = fakeServer([entry(1), entry(2), entry(3)]);
+
+    renderLogs();
+    await advance(0);
+
+    server.restart([
+      entry(1, { message: "B first" }),
+      entry(2, { message: "B second" }),
+    ]);
+    await advance(2_000);
+
+    // after=3 matches nothing in the new ring. Resuming at oldest_id would
+    // skip id 1 too, because the server selects `id > after`.
+    expect(server.afters()).toEqual([undefined, 3, undefined]);
     const lines = screen.getAllByTestId("log-line");
     expect(lines).toHaveLength(2);
-    expect(screen.queryByText("line 3")).not.toBeInTheDocument();
-    expect(within(lineAt(lines, 0)).getByText("after restart 1")).toBeVisible();
-    expect(within(lineAt(lines, 1)).getByText("after restart 2")).toBeVisible();
+    expect(within(lineAt(lines, 0)).getByText("B first")).toBeVisible();
 
     await advance(2_000);
     expect(lastQuery()?.after).toBe(2);
   });
 
-  it("re-reads at once when the first page for a new epoch came back empty", async () => {
+  it("re-reads from the beginning, so the oldest retained line and the drop notice are honest", async () => {
     vi.useFakeTimers();
-    vi.mocked(getLogs)
-      .mockResolvedValueOnce(report({
-        entries: [entry(1), entry(2), entry(3)],
-        epoch: "epoch-a",
-      }))
-      // The dead cursor (3) filtered out the new process's ids 1 and 2.
-      .mockResolvedValueOnce(report({
-        entries: [],
-        epoch: "epoch-b",
-        oldest_id: 1,
-        next_after: 3,
-      }))
-      .mockResolvedValue(report({
-        entries: [
-          entry(1, { message: "fresh 1" }),
-          entry(2, { message: "fresh 2" }),
-        ],
-        epoch: "epoch-b",
-      }));
+    const server = fakeServer([entry(1), entry(2), entry(3)]);
 
     renderLogs();
     await advance(0);
+
+    // The new process's ring already evicted 1-2. Asking with after=3 would
+    // hide id 3 and compute `dropped` against the dead process's ids.
+    server.restart([
+      entry(3, { message: "oldest retained" }),
+      entry(4, { message: "B 4" }),
+      entry(5, { message: "B 5" }),
+    ]);
     await advance(2_000);
 
-    expect(lastQuery()?.after).toBe(1);
-
-    await advance(10);
+    expect(server.afters()).toEqual([undefined, 3, undefined]);
     const lines = screen.getAllByTestId("log-line");
-    expect(lines).toHaveLength(2);
-    expect(screen.queryByText("line 1")).not.toBeInTheDocument();
-    expect(within(lineAt(lines, 0)).getByText("fresh 1")).toBeVisible();
+    expect(lines).toHaveLength(3);
+    expect(within(lineAt(lines, 0)).getByText("oldest retained")).toBeVisible();
+    expect(screen.getByText(/older lines were dropped/i)).toBeVisible();
   });
 
   it("stops autoscrolling on scroll up, counts new lines and jumps to the latest", async () => {
