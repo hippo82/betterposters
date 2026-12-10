@@ -4,6 +4,9 @@ Date: 2026-12-07
 Status: implemented (this document is the design as approved; the shipped
 surface is described where it differs)
 Related: `docs/specs/2026-12-07-test-suite-design.md` (the suite this builds on)
+Superseded in part: settings are no longer read-only — since phase 2 they are
+edited in the console. See `docs/specs/2026-12-10-faza2-design.md`; this document
+remains the record of the phase-1 console design.
 
 ## Intent
 
@@ -22,13 +25,15 @@ single failed poster, and no way to browse the state table without `sqlite3`.
 3. Browse the poster state table: name, type, IMDb id, image tag, last update, last error.
 4. Retry a single item, and trigger a full run (ETag-based or forced) from the browser.
 5. Tail the process log in the browser, with a level filter.
-6. Show effective settings read-only, so the operator sees what the container is running with.
+6. Show the effective settings, so the operator sees what the container is running with
+   *(read-only in phase 1; editable since phase 2 — see `docs/specs/2026-12-10-faza2-design.md`)*.
 7. Stay reachable only from the host; never widen the public API.
 
 ## Non-goals
 
-- No editing of settings from the GUI. `env` stays the single source of truth; the GUI
-  displays values and states that changes require a container restart.
+- Editing settings from the GUI *(phase-1 scope; reversed in phase 2 — see
+  `docs/specs/2026-12-10-faza2-design.md`)*. `env` was the single source of truth then; the
+  GUI displays values and states that changes require a container restart.
 - No authentication or multi-user accounts. The security boundary is the host loopback.
 - No poster image preview and no Jellyfin browsing. The GUI reads our own SQLite table.
 - No history of past runs (only the last run plus live progress).
@@ -102,7 +107,7 @@ New modules and changes:
 | POST | `/api/items/{id}/refresh` | forced re-fetch and re-upload for one item; clears that item's cached btttr result first; `202` accepted, `409` when a run holds the lock, `404` for an unknown id, `503` when the database is unavailable. Outcome of the accepted retry is reported through the item row (`last_error`) and the log, not through the HTTP status: the work outlives the request. |
 | POST | `/api/run` | body `{"force": false}`; `202 {"status": "refresh started"}`, or `202 {"status": "already running"}` when a run holds the lock |
 | GET | `/api/logs?after=<id>&level=` | log entries newer than `id`, capped at 500 |
-| GET | `/api/settings` | read-only snapshot: server URL with the key redacted, interval, language, seasons flag, limits |
+| GET | `/api/settings` | settings snapshot with the key redacted, interval, language, seasons flag, limits *(read-only in phase 1; `PATCH` added in phase 2)* |
 | GET | `/` and assets | the SPA; unknown non-`/api` paths fall back to `index.html` |
 
 `GET /api/logs` answers the ring window plus the metadata the SPA pages with:
@@ -211,7 +216,8 @@ only structural change to `run_once`, and the existing 22 tests pin its behaviou
   `docker logs`; the buffer is additive.
 - No new persistence: no run history, no metrics endpoint change.
 - README gains a "Web GUI" section: how to enable, how to publish loopback-only, what the
-  retry button does, and that settings are read-only.
+  retry button does, and that settings were read-only *(superseded in phase 2 — see
+  `docs/specs/2026-12-10-faza2-design.md`)*.
 
 ## Migration
 
@@ -262,7 +268,8 @@ only structural change to `run_once`, and the existing 22 tests pin its behaviou
    start the GUI; `.env.example` and the README say so. Restructuring one-shot mode to stay
    alive is a behaviour change nobody asked for.
 7. **Layout: three views, controls on the dashboard.** Dashboard = status cards + progress
-   + `Refresh` / `Force` buttons + read-only settings block; Library = table with search,
+   + `Refresh` / `Force` buttons + a settings block (read-only in phase 1; editable since
+   phase 2 — see `docs/specs/2026-12-10-faza2-design.md`); Library = table with search,
    type/state filters, pagination and a per-row retry; Logs = tail with level filter and
    autoscroll. One page, tab state, no router.
 

@@ -20,6 +20,11 @@ services:
       # mapping below publishes it on host loopback only.
       GUI_PORT: "8081"
       GUI_BIND: "0.0.0.0"
+      # Where the console writes its manual backups; inside the data volume.
+      BACKUP_DIR: ${BACKUP_DIR:-/app/data/backups}
+      # The address the API is reached at through your reverse proxy, printed
+      # by /api/info. Empty = derived from the request Host.
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-}
     ports:
       - "8080:8080"
       # Host-only: the GUI has no authentication.
