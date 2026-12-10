@@ -24,6 +24,19 @@ function renderApp() {
 
 const ITEMS_PAYLOAD = { items: [], total: 0, offset: 0, limit: 50 };
 
+const INFO_PAYLOAD = {
+  public_api_url: "http://127.0.0.1:9123",
+  gui_url: "http://127.0.0.1:8081",
+  gui_version: "dev",
+  uptime_seconds: 1,
+  curl_examples: {
+    status: 'curl -s -H "X-API-Token: <token>" http://127.0.0.1:9123/status',
+    metrics: 'curl -s -H "X-API-Token: <token>" http://127.0.0.1:9123/metrics',
+    refresh:
+      'curl -s -X POST -H "X-API-Token: <token>" http://127.0.0.1:9123/refresh',
+  },
+};
+
 const SETTINGS_PAYLOAD = {
   jellyfin_url: "",
   jellyfin_api_key_set: false,
@@ -56,6 +69,12 @@ function stubFetch() {
               ? ITEMS_PAYLOAD
               : String(input).startsWith("/api/settings")
               ? SETTINGS_PAYLOAD
+              : String(input).startsWith("/api/tokens")
+              ? []
+              : String(input).startsWith("/api/backups")
+              ? []
+              : String(input).startsWith("/api/info")
+              ? INFO_PAYLOAD
               : STATUS_PAYLOAD,
           ),
           {
@@ -76,7 +95,7 @@ afterEach(() => {
 });
 
 describe("App", () => {
-  it("renders the four view tabs with Dashboard selected", () => {
+  it("renders the seven view tabs with Dashboard selected", () => {
     renderApp();
 
     const tabs = screen.getAllByRole("tab");
@@ -84,6 +103,9 @@ describe("App", () => {
       "Dashboard",
       "Library",
       "Logs",
+      "Backups",
+      "API keys",
+      "API",
       "Settings",
     ]);
     expect(screen.getByRole("tab", { name: "Dashboard" })).toHaveAttribute(
@@ -93,7 +115,7 @@ describe("App", () => {
     expect(screen.getByRole("heading", { name: "Dashboard" })).toBeVisible();
   });
 
-  it("opens the settings form as the fourth tab", async () => {
+  it("opens the settings form as the last tab", async () => {
     const user = userEvent.setup();
     renderApp();
 
@@ -119,6 +141,20 @@ describe("App", () => {
       "false",
     );
     expect(screen.getByRole("tabpanel")).toHaveAccessibleName("Library");
+  });
+
+  it("wires the system tabs to their views", async () => {
+    const user = userEvent.setup();
+    renderApp();
+
+    await user.click(screen.getByRole("tab", { name: "API keys" }));
+    expect(screen.getByRole("heading", { name: "API keys" })).toBeVisible();
+
+    await user.click(screen.getByRole("tab", { name: "Backups" }));
+    expect(screen.getByRole("heading", { name: "Backups" })).toBeVisible();
+
+    await user.click(screen.getByRole("tab", { name: "API" }));
+    expect(screen.getByRole("heading", { name: "API" })).toBeVisible();
   });
 
   it("moves the selection with the arrow keys", async () => {

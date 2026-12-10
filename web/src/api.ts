@@ -158,8 +158,49 @@ export interface RunResponse {
   status: string;
 }
 
+/** A row of the API-key list. The plaintext token never appears here.
+ *
+ * `source` is issued by this console (`"gui"`); the field is optional so a
+ * caller can build a fixture from the documented shape alone.
+ */
+export interface ApiToken {
+  id: string;
+  name: string;
+  /** First eight characters of the plaintext, for recognition only. */
+  prefix: string;
+  source?: string;
+  created_at: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+}
+
+/** The only answer that carries the plaintext, and only once. */
+export interface CreatedToken extends ApiToken {
+  token: string;
+}
+
+/** One database snapshot as `GET /api/backups` lists it. */
+export interface BackupEntry {
+  name: string;
+  size: number;
+  created_at: string;
+}
+
+/** The public API's addresses and the `curl` strings `GET /api/info` builds. */
+export interface ApiInfo {
+  public_api_url: string;
+  gui_url: string;
+  gui_version: string;
+  uptime_seconds: number;
+  curl_examples: {
+    status: string;
+    metrics: string;
+    refresh: string;
+  };
+}
+
 interface RequestOptions {
-  method?: "GET" | "POST" | "PATCH";
+  method?: "GET" | "POST" | "PATCH" | "DELETE";
   body?: unknown;
   headers?: Record<string, string>;
   signal?: AbortSignal;
@@ -310,4 +351,52 @@ export function retryItem(
     headers: MUTATION_HEADERS,
     signal,
   });
+}
+
+/** Every API key, revoked rows included so the history stays visible. */
+export function getTokens(signal?: AbortSignal): Promise<ApiToken[]> {
+  return request<ApiToken[]>("/api/tokens", { signal });
+}
+
+/** Issue a key; the answer is the only place its plaintext ever appears. */
+export function createToken(
+  name: string,
+  signal?: AbortSignal,
+): Promise<CreatedToken> {
+  return request<CreatedToken>("/api/tokens", {
+    method: "POST",
+    body: { name },
+    headers: MUTATION_HEADERS,
+    signal,
+  });
+}
+
+/** Revoke one key; `404` when the id is unknown or already revoked. */
+export function revokeToken(
+  id: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  return request<void>(`/api/tokens/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: MUTATION_HEADERS,
+    signal,
+  });
+}
+
+/** Snapshot the database now; `507` disk full, `409` same-second collision. */
+export function createBackup(signal?: AbortSignal): Promise<BackupEntry> {
+  return request<BackupEntry>("/api/backup", {
+    method: "POST",
+    headers: MUTATION_HEADERS,
+    signal,
+  });
+}
+
+export function getBackups(signal?: AbortSignal): Promise<BackupEntry[]> {
+  return request<BackupEntry[]>("/api/backups", { signal });
+}
+
+/** Public API addresses, versions and the masked `curl` examples. */
+export function getInfo(signal?: AbortSignal): Promise<ApiInfo> {
+  return request<ApiInfo>("/api/info", { signal });
 }

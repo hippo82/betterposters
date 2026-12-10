@@ -1,17 +1,23 @@
 import { type KeyboardEvent, useRef, useState } from "react";
 import {
   Clapperboard,
+  DatabaseBackup,
+  KeyRound,
   LayoutDashboard,
   LibraryBig,
   ScrollText,
   Settings2,
+  Terminal,
 } from "lucide-react";
 import { getStatus } from "./api";
 import { usePolling } from "./hooks/usePolling";
+import { ApiInfo } from "./views/ApiInfo";
+import { Backups } from "./views/Backups";
 import { Dashboard } from "./views/Dashboard";
 import { Library } from "./views/Library";
 import { Logs } from "./views/Logs";
 import { Settings } from "./views/Settings";
+import { Tokens } from "./views/Tokens";
 
 const STATUS_POLL_MS = 15_000;
 
@@ -30,6 +36,21 @@ const TABS = [
     id: "logs",
     label: "Logs",
     icon: ScrollText,
+  },
+  {
+    id: "backups",
+    label: "Backups",
+    icon: DatabaseBackup,
+  },
+  {
+    id: "tokens",
+    label: "API keys",
+    icon: KeyRound,
+  },
+  {
+    id: "api",
+    label: "API",
+    icon: Terminal,
   },
   {
     id: "settings",
@@ -117,7 +138,7 @@ export function App() {
           <div
             role="tablist"
             onKeyDown={onTabKeyDown}
-            className="flex gap-1 md:flex-col"
+            className="flex flex-wrap gap-1 md:flex-col"
           >
             {TABS.map((entry) => {
               const Icon = entry.icon;
@@ -170,6 +191,9 @@ export function App() {
                 {selected && entry.id === "dashboard" && <Dashboard />}
                 {selected && entry.id === "library" && <Library />}
                 {selected && entry.id === "logs" && <Logs />}
+                {selected && entry.id === "backups" && <Backups />}
+                {selected && entry.id === "tokens" && <Tokens />}
+                {selected && entry.id === "api" && <ApiInfo />}
                 {selected && entry.id === "settings" && <Settings />}
               </section>
             );
