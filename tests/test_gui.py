@@ -1925,7 +1925,13 @@ def test_a_saved_refresh_limit_applies_to_the_running_api(
 
 
 class PreviewResponse:
-    """A scripted upstream image response."""
+    """A scripted upstream image response, streamed as ``requests`` would.
+
+    ``chunks`` is what ``iter_content`` yields, so a test can script a body over
+    many reads (or over the byte cap) without building one big blob; ``content``
+    is the same body as a single attribute, which is what the pre-streaming code
+    read and therefore what a regression would read again.
+    """
 
     def __init__(
         self,
@@ -1933,14 +1939,26 @@ class PreviewResponse:
         body=b"RIFF----WEBP",
         content_type="image/webp",
         location=None,
+        chunks=None,
     ):
         self.status_code = status_code
         self.content = body
+        self._chunks = chunks
+        self.closed = False
         self.headers = {}
         if content_type is not None:
             self.headers["Content-Type"] = content_type
         if location is not None:
             self.headers["Location"] = location
+
+    def iter_content(self, chunk_size=1):
+        if self._chunks is not None:
+            yield from self._chunks
+            return
+        yield self.content
+
+    def close(self):
+        self.closed = True
 
 
 class PreviewRecorder:
@@ -1991,12 +2009,16 @@ def test_poster_preview_requests_the_exact_btttr_url(client, gui_server, monkeyp
     # the upstream type and the proxy's own caching rule
     assert response.headers["Content-Type"] == "image/webp"
     assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["Content-Security-Policy"] == "default-src 'none'"
     assert session.calls == [
         {
             "url": "https://btttr.cc/poster-rqa/imdb/poster-default/tt0133093.jpg"
             "?tag=none&lang=pl&rs=IM",
+            "headers": {},
             "timeout": 5.0,
             "allow_redirects": False,
+            # the body is streamed, so the byte cap and the deadline can apply
+            "stream": True,
         }
     ]
 
@@ -2056,7 +2078,7 @@ def test_poster_preview_serves_a_second_identical_call_from_cache(
 ):
     session = recording_preview_session(
         monkeypatch,
-        PreviewResponse(body=b"first"),
+        PreviewResponse(body=b"first", content_type="image/png"),
         PreviewResponse(body=b"second"),
         PreviewResponse(body=b"third"),
     )
@@ -2066,6 +2088,11 @@ def test_poster_preview_serves_a_second_identical_call_from_cache(
     second = client.get(url, timeout=5)
 
     assert [first.content, second.content] == [b"first", b"first"]
+    # the cached answer keeps both halves of the entry, the type included
+    assert [first.headers["Content-Type"], second.headers["Content-Type"]] == [
+        "image/png",
+        "image/png",
+    ]
     assert len(session.calls) == 1
 
     # a different option set is a different image and a different key
@@ -2089,6 +2116,9 @@ def test_poster_preview_serves_a_second_identical_call_from_cache(
         "tt12%2F..",
         "tt%20",
         "tt-1",
+        # a bare ``$`` anchor would accept this: ``$`` matches before a newline
+        "tt1%0A",
+        "tt0133093%0A",
     ],
 )
 def test_poster_preview_rejects_a_malformed_imdb_id(
@@ -2125,9 +2155,10 @@ def test_poster_preview_rejects_an_unknown_option_value(
 
 
 def test_poster_preview_maps_an_upstream_404(client, gui_server, monkeypatch):
+    missing = PreviewResponse(status_code=404, content_type="text/plain")
     session = recording_preview_session(
         monkeypatch,
-        PreviewResponse(status_code=404, content_type="text/plain"),
+        missing,
         PreviewResponse(status_code=404, content_type="text/plain"),
     )
     url = f"{gui_server.url}/api/preview/poster/tt1"
@@ -2139,6 +2170,8 @@ def test_poster_preview_maps_an_upstream_404(client, gui_server, monkeypatch):
     assert first.json() == {"error": "poster not found"}
     # a failure is not an image: it must not be cached
     assert len(session.calls) == 2
+    # the body is never read, and the response is still closed
+    assert missing.closed
 
 
 @pytest.mark.parametrize(
@@ -2183,8 +2216,11 @@ def test_poster_preview_maps_an_upstream_failure_to_502(
     "upstream,expected",
     [
         pytest.param("image/avif", "image/avif", id="kept"),
+        pytest.param("image/png; charset=binary", "image/png", id="parameter-dropped"),
         pytest.param("IMAGE/PNG", "image/png", id="lower-cased"),
         pytest.param("text/html", "image/webp", id="not-an-image"),
+        # an SVG is a document that can carry script, served from our own origin
+        pytest.param("image/svg+xml", "image/webp", id="svg-refused"),
         pytest.param("image/webp\r\nX-Evil: 1", "image/webp", id="header-injection"),
         pytest.param("", "image/webp", id="missing"),
     ],
@@ -2199,6 +2235,50 @@ def test_preview_echoes_only_a_plausible_image_type(
     assert response.status_code == 200
     assert response.headers["Content-Type"] == expected
     assert "X-Evil" not in response.headers
+
+
+def test_poster_preview_aborts_a_body_over_the_byte_cap(
+    client, gui_server, monkeypatch
+):
+    """A body past the cap is abandoned mid-stream, not read and then dropped."""
+    oversized = PreviewResponse(
+        body=b"x" * (gui._PREVIEW_MAX_BODY + 1),
+        chunks=[b"x" * gui._PREVIEW_CHUNK]
+        * (gui._PREVIEW_MAX_BODY // gui._PREVIEW_CHUNK + 1),
+    )
+    session = recording_preview_session(monkeypatch, oversized, oversized)
+    url = f"{gui_server.url}/api/preview/poster/tt1"
+
+    first = client.get(url, timeout=10)
+    second = client.get(url, timeout=10)
+
+    assert [first.status_code, second.status_code] == [502, 502]
+    assert first.json() == {"error": "poster service response is too large"}
+    # an abandoned body is not an entry: the second call goes upstream again
+    assert len(session.calls) == 2
+    assert oversized.closed
+
+
+def test_poster_preview_aborts_when_the_deadline_passes(
+    client, gui_server, monkeypatch
+):
+    """A trickle keeps the read timeout alive; the wall clock ends it anyway."""
+    clock = [0.0]
+    monkeypatch.setattr(gui, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+
+    class Trickle(PreviewResponse):
+        def iter_content(self, chunk_size=1):
+            for _ in range(20):
+                clock[0] += 3.0
+                yield b"x" * 1024
+
+    session = recording_preview_session(monkeypatch, Trickle())
+
+    response = client.get(f"{gui_server.url}/api/preview/poster/tt1", timeout=5)
+
+    assert response.status_code == 502
+    assert response.json() == {"error": "poster service response took too long"}
+    assert len(session.calls) == 1
 
 
 def test_preview_cache_expires_after_its_ttl(monkeypatch):
@@ -2230,6 +2310,22 @@ def test_preview_cache_evicts_the_oldest_entry_and_skips_oversized_bodies():
     assert cache.get(("big",)) is None
 
 
+def test_preview_cache_evicts_by_total_bytes_and_refuses_an_oversized_entry():
+    """The count is not the only bound: 64 entries of 4 MB would be a leak."""
+    cache = gui.PreviewCache(ttl=60.0, max_entries=100, max_bytes=10)
+    cache.put(("a",), "image/webp", b"x" * 6)
+    cache.put(("b",), "image/webp", b"x" * 6)
+
+    # 12 bytes do not fit in a 10-byte budget, so the oldest goes
+    assert cache.get(("a",)) is None
+    assert cache.get(("b",)) == ("image/webp", b"x" * 6)
+
+    # an entry larger than the whole budget is refused, and evicts nothing
+    cache.put(("c",), "image/webp", b"x" * 11)
+    assert cache.get(("c",)) is None
+    assert cache.get(("b",)) == ("image/webp", b"x" * 6)
+
+
 def test_jellyfin_cover_sends_the_stored_key(client, gui_server, db_path, monkeypatch):
     store_settings(
         db_path, jellyfin_url="http://jellyfin.test", jellyfin_api_key="cover-key"
@@ -2252,9 +2348,46 @@ def test_jellyfin_cover_sends_the_stored_key(client, gui_server, db_path, monkey
             "headers": {"Authorization": 'MediaBrowser Token="cover-key"'},
             "timeout": 5.0,
             "allow_redirects": False,
+            "stream": True,
         }
     ]
     # the key travels in a header and appears nowhere in the answer
+    assert b"cover-key" not in response.content
+    assert response.headers["Content-Security-Policy"] == "default-src 'none'"
+
+
+@pytest.mark.parametrize(
+    "outcome,status,message",
+    [
+        pytest.param(
+            PreviewResponse(status_code=404, content_type="text/plain"),
+            404,
+            "cover not found",
+            id="not-found",
+        ),
+        pytest.param(
+            requests.exceptions.Timeout("slow"),
+            502,
+            "Jellyfin timed out",
+            id="timeout",
+        ),
+    ],
+)
+def test_jellyfin_cover_maps_an_upstream_failure(
+    client, gui_server, db_path, monkeypatch, outcome, status, message
+):
+    store_settings(
+        db_path, jellyfin_url="http://jellyfin.test", jellyfin_api_key="cover-key"
+    )
+    session = recording_preview_session(monkeypatch, outcome)
+
+    response = client.get(
+        f"{gui_server.url}/api/preview/jellyfin/{JELLYFIN_ITEM}", timeout=5
+    )
+
+    assert response.status_code == status
+    assert response.json() == {"error": message}
+    assert len(session.calls) == 1
     assert b"cover-key" not in response.content
 
 
@@ -2302,6 +2435,9 @@ def test_jellyfin_cover_requires_a_configured_server(
         "..%2F..%2Fetc%2Fpasswd",
         "0123456789abcdef0123456789abcde%2F",
         "0123456789abcdef0123456789abcde%E2%82%AC",
+        # a bare ``$`` anchor would accept a trailing newline
+        "abc%0A",
+        "0123456789abcdef0123456789abcdef%0A",
         "",
     ],
 )

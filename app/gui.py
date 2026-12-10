@@ -48,9 +48,11 @@ directory is a 400 before any file is opened.
 
 The preview routes are reads: they proxy exactly two upstreams - ``btttr.cc``
 and the configured Jellyfin URL - and no request parameter can name a third.
-Both carry the upstream content type, ``Cache-Control: no-store`` for the
-browser, and a short in-memory cache of their own (the browser is not allowed to
-keep an image that a settings change has outdated).
+Both carry a raster type from the upstream answer, ``Cache-Control: no-store``
+for the browser, and a short in-memory cache of their own (the browser is not
+allowed to keep an image that a settings change has outdated). The body is read
+as a stream under a 4 MB cap and a 10 s deadline, so an upstream that answers
+with something huge, or drips it a byte at a time, costs one 502 and no memory.
 """
 
 from __future__ import annotations
@@ -98,21 +100,34 @@ _BUILD_HINT = (
     "(default: gui_dist next to main.py).\n"
 )
 
-_PREVIEW_TIMEOUT = 5.0
+_PREVIEW_TIMEOUT = 5.0  # connect, and each read
+# Wall clock for one preview. A per-read timeout starts again on every byte, so a
+# trickle would hold a handler thread indefinitely; this deadline is checked per
+# chunk and does not.
+_PREVIEW_DEADLINE = 10.0
+_PREVIEW_CHUNK = 64 * 1024
 _PREVIEW_TTL = 10 * 60.0
 _PREVIEW_CACHE_SIZE = 64
-# An image bigger than this is still proxied, just not retained: the cache is a
-# convenience for a polling console, not a second copy of the library.
+# Hard cap on one upstream body, enforced while streaming: past it the request is
+# abandoned, not merely kept out of the cache.
 _PREVIEW_MAX_BODY = 4 * 1024 * 1024
+# Total body bytes the cache may hold. The count and this budget both have to
+# fit; entries are dropped oldest first until they do.
+_PREVIEW_CACHE_BYTES = 32 * 1024 * 1024
 _POSTER_PREVIEW_PREFIX = "/api/preview/poster/"
 _JELLYFIN_PREVIEW_PREFIX = "/api/preview/jellyfin/"
 # btttr ids are ``tt`` and 1-10 digits; Jellyfin's are 32 hex characters, with
 # the looser alphanumeric form accepted for an id from another server version.
-_IMDB_ID = re.compile(r"^tt\d{1,10}$")
-_ITEM_ID = re.compile(r"^(?:[0-9a-f]{32}|[A-Za-z0-9]{1,64})$")
-# A Content-Type that is safe to echo: an image type and nothing else, so an
-# upstream header cannot inject a second header or a charset we did not mean.
-_IMAGE_TYPE = re.compile(r"image/[a-z0-9][a-z0-9.+-]{0,31}")
+# Matched with ``fullmatch``, never ``$``: ``$`` also matches before a trailing
+# newline, so ``tt1%0A`` would be read as ``tt1``.
+_IMDB_ID = re.compile(r"tt\d{1,10}")
+_ITEM_ID = re.compile(r"(?:[0-9a-f]{32}|[A-Za-z0-9]{1,64})")
+# Only these upstream types are echoed. SVG is deliberately absent: it is a
+# document that can carry script, and this route serves from the console's own
+# origin, so an SVG from btttr.cc would run there. Anything else becomes webp.
+_IMAGE_TYPES = frozenset(
+    {"image/webp", "image/jpeg", "image/png", "image/gif", "image/avif"}
+)
 _FLAG_TRUE = frozenset({"1", "true", "yes", "on"})
 _FLAG_FALSE = frozenset({"0", "false", "no", "off"})
 
@@ -562,16 +577,100 @@ def _preview_options(query: dict[str, list[str]]) -> PosterOptions:
 
 
 def _image_content_type(upstream: str | None) -> str:
-    """The upstream image type, or btttr's default when the header is unusable.
+    """The upstream type when it is a raster image, else btttr's default.
 
     Echoing an arbitrary ``Content-Type`` would put an upstream-controlled string
-    into a response header; only ``image/<token>`` is accepted, which is both the
-    real answer and impossible to use for splitting a response.
+    into a response header, and ``image/svg+xml`` is worse than unhelpful: it is a
+    document that can carry script, served here from the console's own origin. A
+    declared parameter (``image/png; charset=binary``) is dropped, and anything
+    outside the allowlist becomes ``image/webp`` - a browser then shows a broken
+    image, never executes it.
     """
-    value = (upstream or "").strip().lower()
-    if _IMAGE_TYPE.fullmatch(value):
-        return value
-    return "image/webp"
+    value = (upstream or "").split(";", 1)[0].strip().lower()
+    return value if value in _IMAGE_TYPES else "image/webp"
+
+
+class _PreviewBodyError(Exception):
+    """The upstream body passed the byte cap or the wall-clock deadline."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+class _PreviewError(Exception):
+    """An upstream answer a route turns into ``status`` and that message."""
+
+    def __init__(self, status: int, message: str) -> None:
+        self.status = status
+        self.message = message
+        super().__init__(message)
+
+
+def _read_preview_body(response: requests.Response, deadline_at: float) -> bytes:
+    """Read a streamed preview body under a byte cap and a wall-clock deadline.
+
+    ``iter_content`` is what makes the cap real: a GET without ``stream=True``
+    (and ``response.content``) materialises the whole body first, so a size check
+    afterwards would bound the cache and not the process. The deadline is checked
+    per chunk because a per-read timeout starts again on every byte.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    for chunk in response.iter_content(_PREVIEW_CHUNK):
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > _PREVIEW_MAX_BODY:
+            raise _PreviewBodyError("is too large")
+        if time.monotonic() >= deadline_at:
+            raise _PreviewBodyError("took too long")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _fetch_preview(
+    url: str,
+    headers: dict[str, str],
+    *,
+    service: str,
+    missing: str,
+) -> tuple[str, bytes]:
+    """GET one preview image: ``(content_type, body)`` or ``_PreviewError``.
+
+    The response is streamed and always closed, so an abandoned body does not
+    leak a socket. Only the transport and the limits live here; the two routes
+    differ in their cache key and in the words of the message.
+    """
+    deadline_at = time.monotonic() + _PREVIEW_DEADLINE
+    try:
+        response = PREVIEW_SESSION.get(
+            url,
+            headers=headers,
+            timeout=_PREVIEW_TIMEOUT,
+            allow_redirects=False,
+            stream=True,
+        )
+    except requests.exceptions.Timeout:
+        raise _PreviewError(502, f"{service} timed out") from None
+    except requests.exceptions.RequestException:
+        raise _PreviewError(502, f"{service} unreachable") from None
+    try:
+        if response.status_code == 404:
+            raise _PreviewError(404, missing)
+        if response.status_code != 200:
+            raise _PreviewError(502, f"{service} returned HTTP {response.status_code}")
+        content_type = _image_content_type(response.headers.get("Content-Type"))
+        try:
+            body = _read_preview_body(response, deadline_at)
+        except _PreviewBodyError as exc:
+            raise _PreviewError(502, f"{service} response {exc.reason}") from None
+    except requests.exceptions.RequestException:
+        # A broken or stalled body arrives as a transport error mid-stream.
+        raise _PreviewError(502, f"{service} unreachable") from None
+    finally:
+        response.close()
+    return content_type, body
 
 
 class PreviewCache:
@@ -580,20 +679,24 @@ class PreviewCache:
     Keyed by whatever names the image exactly - ``(imdb_id, options_hash)`` for
     btttr, ``(item_id, revision)`` for Jellyfin - so a settings change cannot be
     served from an entry an older configuration filled. Entries expire after
-    ``ttl`` seconds and the oldest insertion is dropped when ``max_entries`` is
-    reached: a preview is cheap to refetch, so plain FIFO is enough and recency
-    bookkeeping would only add state to get wrong.
+    ``ttl`` seconds; the oldest insertion is dropped when ``max_entries`` or
+    ``max_bytes`` is reached, because a preview is cheap to refetch and neither
+    the count nor the byte total may grow without a bound. Recency bookkeeping
+    would only add state to get wrong.
     """
 
     def __init__(
         self,
         ttl: float = _PREVIEW_TTL,
         max_entries: int = _PREVIEW_CACHE_SIZE,
+        max_bytes: int = _PREVIEW_CACHE_BYTES,
     ) -> None:
         self._ttl = ttl
         self._max = max_entries
+        self._max_bytes = max_bytes
         self._lock = threading.Lock()
         self._entries: dict[tuple[Any, ...], tuple[float, str, bytes]] = {}
+        self._total = 0
 
     def get(self, key: tuple[Any, ...]) -> tuple[str, bytes] | None:
         """``(content_type, body)`` while the entry is fresh, else ``None``."""
@@ -604,24 +707,33 @@ class PreviewCache:
             stored_at, content_type, body = entry
             if time.monotonic() - stored_at >= self._ttl:
                 del self._entries[key]
+                self._total -= len(body)
                 return None
             return content_type, body
 
     def put(self, key: tuple[Any, ...], content_type: str, body: bytes) -> None:
-        if len(body) > _PREVIEW_MAX_BODY:
+        if len(body) > _PREVIEW_MAX_BODY or len(body) > self._max_bytes:
+            # One body that cannot fit is not stored at all: keeping it would
+            # break the budget it was supposed to respect.
             return
         with self._lock:
             if key in self._entries:
                 # A refresh re-inserts, which also moves the entry to the back
                 # of the queue: a body we just fetched is the last to evict.
-                del self._entries[key]
-            elif len(self._entries) >= self._max:
-                del self._entries[next(iter(self._entries))]
+                self._total -= len(self._entries.pop(key)[2])
+            while self._entries and (
+                len(self._entries) >= self._max
+                or self._total + len(body) > self._max_bytes
+            ):
+                entry = self._entries.pop(next(iter(self._entries)))
+                self._total -= len(entry[2])
             self._entries[key] = (time.monotonic(), content_type, body)
+            self._total += len(body)
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._total = 0
 
 
 # Process-wide: the console polls a handful of images, and the cache is what
@@ -1095,12 +1207,20 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
                 self.close_connection = True
 
     def _send_preview(self, content_type: str, body: bytes) -> None:
-        """A proxied image: the upstream type, but never a cached one."""
+        """A proxied image: the upstream type, but never a cached one.
+
+        ``default-src 'none'`` means that even if a type slipped past the raster
+        allowlist, the document could load and execute nothing.
+        """
         self._send_bytes(
             200,
             body,
             content_type,
-            {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            {
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'",
+            },
         )
 
     def _handle_preview(self, path: str, query: dict[str, list[str]]) -> None:
@@ -1122,9 +1242,10 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         Only ``btttr.cc`` is ever contacted: ``posters.poster_url`` writes the
         host, and the id is shape-checked before it is encoded into the path. A
         redirect is not followed - a 3xx is just a non-200 upstream - so the route
-        cannot be steered anywhere else.
+        cannot be steered anywhere else. The body is streamed under a byte cap and
+        a wall-clock deadline (see ``_fetch_preview``).
         """
-        if not _IMDB_ID.match(imdb_id):
+        if not _IMDB_ID.fullmatch(imdb_id):
             self._send(400, {"error": "invalid imdb id"})
             return
         try:
@@ -1140,31 +1261,17 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             return
 
         try:
-            response = PREVIEW_SESSION.get(
+            content_type, body = _fetch_preview(
                 posters.poster_url(imdb_id, opts),
-                timeout=_PREVIEW_TIMEOUT,
-                allow_redirects=False,
+                {},
+                service="poster service",
+                missing="poster not found",
             )
-        except requests.exceptions.Timeout:
-            self._send(502, {"error": "poster service timed out"})
+        except _PreviewError as exc:
+            self._send(exc.status, {"error": exc.message})
             return
-        except requests.exceptions.RequestException:
-            self._send(502, {"error": "poster service unreachable"})
-            return
-
-        if response.status_code == 404:
-            self._send(404, {"error": "poster not found"})
-            return
-        if response.status_code != 200:
-            self._send(
-                502,
-                {"error": f"poster service returned HTTP {response.status_code}"},
-            )
-            return
-
-        content_type = _image_content_type(response.headers.get("Content-Type"))
-        PREVIEW_CACHE.put(key, content_type, response.content)
-        self._send_preview(content_type, response.content)
+        PREVIEW_CACHE.put(key, content_type, body)
+        self._send_preview(content_type, body)
 
     def _handle_jellyfin_preview(self, item_id: str) -> None:
         """Proxy one Jellyfin cover with the stored key.
@@ -1173,9 +1280,10 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         request can name another host and there is no URL parameter to abuse. The
         cache key carries the settings revision, so saving a new address, key or
         anything else drops every cover cached before it (the key itself is never
-        logged or returned).
+        logged or returned). The body is streamed under the same caps as the
+        poster route.
         """
-        if not _ITEM_ID.match(item_id):
+        if not _ITEM_ID.fullmatch(item_id):
             self._send(400, {"error": "invalid item id"})
             return
         cfg = settings.current()
@@ -1191,31 +1299,18 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             self._send_preview(*cached)
             return
 
-        headers = {"Authorization": f'MediaBrowser Token="{cfg.jellyfin_api_key}"'}
         try:
-            response = PREVIEW_SESSION.get(
+            content_type, body = _fetch_preview(
                 f"{base}/Items/{item_id}/Images/Primary",
-                headers=headers,
-                timeout=_PREVIEW_TIMEOUT,
-                allow_redirects=False,
+                {"Authorization": f'MediaBrowser Token="{cfg.jellyfin_api_key}"'},
+                service="Jellyfin",
+                missing="cover not found",
             )
-        except requests.exceptions.Timeout:
-            self._send(502, {"error": "Jellyfin timed out"})
+        except _PreviewError as exc:
+            self._send(exc.status, {"error": exc.message})
             return
-        except requests.exceptions.RequestException:
-            self._send(502, {"error": "Jellyfin unreachable"})
-            return
-
-        if response.status_code == 404:
-            self._send(404, {"error": "cover not found"})
-            return
-        if response.status_code != 200:
-            self._send(502, {"error": f"Jellyfin returned HTTP {response.status_code}"})
-            return
-
-        content_type = _image_content_type(response.headers.get("Content-Type"))
-        PREVIEW_CACHE.put(key, content_type, response.content)
-        self._send_preview(content_type, response.content)
+        PREVIEW_CACHE.put(key, content_type, body)
+        self._send_preview(content_type, body)
 
     def _mutation_guard(self) -> bool:
         """Host allowlist, then the CSRF header, then a same-origin check."""
