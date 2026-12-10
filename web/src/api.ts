@@ -14,11 +14,18 @@ export const MUTATION_HEADERS: Record<string, string> = {
 /** A non-2xx answer from the GUI API, carrying the server's `error` text. */
 export class ApiError extends Error {
   readonly status: number;
+  /** Per-field messages a settings `422` carries; empty for every other answer. */
+  readonly errors: Record<string, string>;
 
-  constructor(status: number, message: string) {
+  constructor(
+    status: number,
+    message: string,
+    errors: Record<string, string> = {},
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.errors = errors;
   }
 }
 
@@ -108,45 +115,90 @@ export interface LogsResponse {
   oldest_id: number | null;
 }
 
+/** The stored configuration as `GET /api/settings` returns it.
+ *
+ * The Jellyfin key never leaves the server: the payload carries
+ * `jellyfin_api_key_set` instead, so no component can render a secret.
+ */
 export interface Settings {
-  server_url: string;
-  run_interval_minutes: number;
+  jellyfin_url: string;
+  jellyfin_api_key_set: boolean;
   poster_lang: string;
+  poster_trend_tags: boolean;
+  poster_quality_tags: boolean;
+  poster_show_genre: boolean;
+  poster_show_rating: boolean;
+  poster_age_rating: boolean;
+  poster_rating_source: string;
   update_seasons: boolean;
   check_workers: number;
-  api_port: number | null;
-  gui_port: number | null;
-  gui_bind: string;
-  api_key: string;
-  api_token: string;
+  run_interval_minutes: number;
+  api_rate_limit: number;
+  api_global_refresh_limit: number;
+  api_status_rate_limit: number;
+  auth_fail_limit: number;
+  auth_lockout_minutes: number;
+  revision: number;
 }
+
+/** A partial update; every field the server accepts on `PATCH /api/settings`.
+ *
+ * `jellyfin_api_key` is write-only and blank means "keep the stored one".
+ */
+export type SettingsPatch =
+  & Partial<Omit<Settings, "revision" | "jellyfin_api_key_set">>
+  & { jellyfin_api_key?: string };
+
+/** What `POST /api/settings/test-jellyfin` reports either way. */
+export type JellyfinProbe =
+  | { ok: true; name: string; version: string }
+  | { ok: false; error: string };
 
 export interface RunResponse {
   status: string;
 }
 
 interface RequestOptions {
-  method?: "GET" | "POST";
+  method?: "GET" | "POST" | "PATCH";
   body?: unknown;
   headers?: Record<string, string>;
   signal?: AbortSignal;
 }
 
-async function readError(response: Response): Promise<string> {
+/** The `errors` map of a `422`, keeping only the entries a form can show. */
+function fieldErrors(value: unknown): Record<string, string> {
+  const errors: Record<string, string> = {};
+  if (value === null || typeof value !== "object") return errors;
+  for (
+    const [field, message] of Object.entries(value as Record<string, unknown>)
+  ) {
+    if (typeof message === "string") errors[field] = message;
+  }
+  return errors;
+}
+
+async function readFailure(
+  response: Response,
+): Promise<{ message: string; errors: Record<string, string> }> {
   try {
     const payload: unknown = await response.json();
-    if (
-      payload !== null &&
-      typeof payload === "object" &&
-      "error" in payload &&
-      typeof (payload as { error: unknown }).error === "string"
-    ) {
-      return (payload as { error: string }).error;
+    if (payload !== null && typeof payload === "object") {
+      const record = payload as Record<string, unknown>;
+      const errors = fieldErrors(record.errors);
+      if (typeof record.error === "string") {
+        return { message: record.error, errors };
+      }
+      if (Object.keys(errors).length > 0) {
+        return { message: Object.values(errors).join("; "), errors };
+      }
     }
   } catch {
     // A non-JSON error body (proxy page, truncated response) falls back below.
   }
-  return `request failed with status ${response.status}`;
+  return {
+    message: `request failed with status ${response.status}`,
+    errors: {},
+  };
 }
 
 async function request<T>(
@@ -169,7 +221,8 @@ async function request<T>(
 
   const response = await fetch(path, init);
   if (!response.ok) {
-    throw new ApiError(response.status, await readError(response));
+    const failure = await readFailure(response);
+    throw new ApiError(response.status, failure.message, failure.errors);
   }
   const text = await response.text();
   return (text ? JSON.parse(text) : undefined) as T;
@@ -210,6 +263,33 @@ export function getLogs(
 
 export function getSettings(signal?: AbortSignal): Promise<Settings> {
   return request<Settings>("/api/settings", { signal });
+}
+
+/** Store a partial update; a rejected value throws an `ApiError` with `422` and
+ * a per-field `errors` map. The answer is the new redacted snapshot. */
+export function patchSettings(
+  patch: SettingsPatch,
+  signal?: AbortSignal,
+): Promise<Settings> {
+  return request<Settings>("/api/settings", {
+    method: "PATCH",
+    body: patch,
+    headers: MUTATION_HEADERS,
+    signal,
+  });
+}
+
+/** Probe a Jellyfin server; an unreachable one is a `200` with `ok: false`. */
+export function testJellyfin(
+  payload: { url?: string; api_key?: string } = {},
+  signal?: AbortSignal,
+): Promise<JellyfinProbe> {
+  return request<JellyfinProbe>("/api/settings/test-jellyfin", {
+    method: "POST",
+    body: payload,
+    headers: MUTATION_HEADERS,
+    signal,
+  });
 }
 
 export function run(force = false, signal?: AbortSignal): Promise<RunResponse> {

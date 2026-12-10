@@ -4,12 +4,14 @@ import {
   LayoutDashboard,
   LibraryBig,
   ScrollText,
+  Settings2,
 } from "lucide-react";
 import { getStatus } from "./api";
 import { usePolling } from "./hooks/usePolling";
 import { Dashboard } from "./views/Dashboard";
 import { Library } from "./views/Library";
 import { Logs } from "./views/Logs";
+import { Settings } from "./views/Settings";
 
 const STATUS_POLL_MS = 15_000;
 
@@ -28,6 +30,11 @@ const TABS = [
     id: "logs",
     label: "Logs",
     icon: ScrollText,
+  },
+  {
+    id: "settings",
+    label: "Settings",
+    icon: Settings2,
   },
 ] as const;
 
@@ -163,6 +170,7 @@ export function App() {
                 {selected && entry.id === "dashboard" && <Dashboard />}
                 {selected && entry.id === "library" && <Library />}
                 {selected && entry.id === "logs" && <Logs />}
+                {selected && entry.id === "settings" && <Settings />}
               </section>
             );
           })}

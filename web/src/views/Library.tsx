@@ -59,6 +59,37 @@ function detailsId(item: PosterItem): string {
   return `library-detail-${encodeURIComponent(item.item_id)}`;
 }
 
+/**
+ * The Jellyfin cover, proxied by the console so the key never reaches the page.
+ * An item the server cannot render (no key, upstream 404) leaves a blank block
+ * rather than a broken-image icon; the name beside it is the real information.
+ */
+function Cover({ item }: { item: PosterItem }) {
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return (
+      <span
+        data-testid="cover-fallback"
+        aria-hidden="true"
+        className="block h-[60px] w-[40px] rounded-panel border border-line bg-canvas"
+      />
+    );
+  }
+  return (
+    <img
+      src={`/api/preview/jellyfin/${encodeURIComponent(item.item_id)}`}
+      alt=""
+      width={40}
+      height={60}
+      loading="lazy"
+      decoding="async"
+      data-testid="cover-image"
+      onError={() => setFailed(true)}
+      className="h-[60px] w-[40px] rounded-panel border border-line bg-canvas object-cover"
+    />
+  );
+}
+
 function formatAbsolute(value: string | null | undefined): string {
   if (!value) return MISSING;
   const date = new Date(value);
@@ -317,6 +348,12 @@ export function Library() {
   }
 
   const columns: Column<PosterItem>[] = [
+    {
+      id: "cover",
+      header: "Cover",
+      className: "w-14",
+      cell: (item) => <Cover item={item} />,
+    },
     {
       id: "name",
       header: "Name",

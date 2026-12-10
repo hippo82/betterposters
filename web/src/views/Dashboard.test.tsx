@@ -43,18 +43,24 @@ const FULL_STATUS: StatusResponse = {
 };
 
 const SETTINGS: Settings = {
-  server_url: "http://jellyfin.local:8096",
-  run_interval_minutes: 15,
+  jellyfin_url: "http://jellyfin.local:8096",
+  jellyfin_api_key_set: true,
   poster_lang: "en",
+  poster_trend_tags: true,
+  poster_quality_tags: false,
+  poster_show_genre: true,
+  poster_show_rating: true,
+  poster_age_rating: false,
+  poster_rating_source: "avg",
   update_seasons: true,
+  run_interval_minutes: 15,
   check_workers: 8,
-  api_port: 8080,
-  gui_port: 8081,
-  gui_bind: "0.0.0.0",
-  // Deliberately not the masked value the server sends: a panel that
-  // rendered whatever arrived would still show "***" in that case.
-  api_key: "secret-key",
-  api_token: "secret-token",
+  api_rate_limit: 5,
+  api_global_refresh_limit: 20,
+  api_status_rate_limit: 30,
+  auth_fail_limit: 5,
+  auth_lockout_minutes: 10,
+  revision: 3,
 };
 
 function runningStatus(): StatusResponse {
@@ -218,19 +224,16 @@ describe("Dashboard", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("renders the read-only settings, masks the secrets and names the restart", async () => {
+  it("renders the read-only settings summary and points at the Settings tab", async () => {
     renderDashboard();
 
     expect(
       await screen.findByText("http://jellyfin.local:8096"),
     ).toBeVisible();
+    expect(screen.getByText("Configured")).toBeVisible();
     expect(screen.getByText("Yes")).toBeVisible();
-    expect(screen.getAllByText("***")).toHaveLength(2);
-    // A regex, not the exact text: a row rendering "key secret-key" would still
-    // contain the secret even though no text node equals it.
-    expect(screen.queryByText(/secret-key/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/secret-token/)).not.toBeInTheDocument();
-    expect(screen.getByText(/container restart/i)).toBeVisible();
+    expect(screen.getByText(/editable in the settings tab/i)).toBeVisible();
+    expect(screen.queryByText(/restart/i)).not.toBeInTheDocument();
   });
 
   it("names a run started through the API instead of title-casing the token", async () => {

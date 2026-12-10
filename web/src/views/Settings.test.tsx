@@ -1,0 +1,231 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  ApiError,
+  getSettings,
+  patchSettings,
+  type Settings,
+  testJellyfin,
+} from "../api";
+import { Settings as SettingsView } from "./Settings";
+
+vi.mock("../api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api")>();
+  return {
+    ...actual,
+    getSettings: vi.fn(),
+    patchSettings: vi.fn(),
+    testJellyfin: vi.fn(),
+  };
+});
+
+const SAVED: Settings = {
+  jellyfin_url: "http://jellyfin.local:8096",
+  jellyfin_api_key_set: true,
+  poster_lang: "en",
+  poster_trend_tags: true,
+  poster_quality_tags: false,
+  poster_show_genre: true,
+  poster_show_rating: true,
+  poster_age_rating: false,
+  poster_rating_source: "avg",
+  update_seasons: true,
+  check_workers: 8,
+  run_interval_minutes: 15,
+  api_rate_limit: 5,
+  api_global_refresh_limit: 20,
+  api_status_rate_limit: 30,
+  auth_fail_limit: 5,
+  auth_lockout_minutes: 10,
+  revision: 3,
+};
+
+function renderSettings() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+  });
+  return render(
+    <QueryClientProvider client={client}>
+      <SettingsView />
+    </QueryClientProvider>,
+  );
+}
+
+beforeEach(() => {
+  vi.mocked(getSettings).mockResolvedValue(SAVED);
+  vi.mocked(patchSettings).mockResolvedValue(SAVED);
+  vi.mocked(testJellyfin).mockResolvedValue({
+    ok: true,
+    name: "Jellyfin",
+    version: "10.9.11",
+  });
+});
+
+describe("Settings", () => {
+  it("renders the stored values and an empty key field marked configured", async () => {
+    renderSettings();
+
+    const url = await screen.findByLabelText("Server URL");
+    expect(url).toHaveValue("http://jellyfin.local:8096");
+
+    expect(screen.getByLabelText("Language")).toHaveValue("en");
+    expect(screen.getByLabelText("Rating source")).toHaveValue("avg");
+    expect(screen.getByRole("checkbox", { name: "Trending tags" }))
+      .toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Quality tags" }))
+      .not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Update season posters" }))
+      .toBeChecked();
+
+    expect(screen.getByLabelText("Interval (minutes)")).toHaveValue(15);
+    expect(screen.getByLabelText("Check workers")).toHaveValue(8);
+    expect(screen.getByLabelText("Refresh requests per client"))
+      .toHaveValue(5);
+    expect(screen.getByLabelText("Lockout (minutes)")).toHaveValue(10);
+
+    // The secret never arrives over the wire; the field says a key is stored
+    // and stays empty until the user asks to replace it.
+    const key = screen.getByLabelText("API key");
+    expect(key).toHaveValue("");
+    expect(key).toBeDisabled();
+    expect(key.getAttribute("placeholder")).toMatch(/configured/i);
+
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  });
+
+  it("marks the form dirty on one edit and saves only that field", async () => {
+    const user = userEvent.setup();
+    vi.mocked(patchSettings).mockResolvedValue({ ...SAVED, poster_lang: "pl" });
+    renderSettings();
+
+    const save = await screen.findByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
+
+    await user.selectOptions(screen.getByLabelText("Language"), "pl");
+
+    expect(save).toBeEnabled();
+    expect(screen.getByText("Unsaved changes")).toBeVisible();
+
+    await user.click(save);
+
+    expect(patchSettings).toHaveBeenCalledWith({ poster_lang: "pl" });
+    expect(await screen.findByText("Saved")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  });
+
+  it("renders a 422 next to the field and keeps the draft", async () => {
+    const user = userEvent.setup();
+    vi.mocked(patchSettings).mockRejectedValue(
+      new ApiError(422, "must be at least 1", {
+        check_workers: "must be at least 1",
+      }),
+    );
+    renderSettings();
+
+    const workers = await screen.findByLabelText("Check workers");
+    await user.clear(workers);
+    await user.type(workers, "0");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    expect(await screen.findByText("must be at least 1")).toBeVisible();
+    expect(workers).toHaveAttribute("aria-invalid", "true");
+    expect(workers).toHaveValue(0);
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+  });
+
+  it("restores the fetched values on Reset", async () => {
+    const user = userEvent.setup();
+    renderSettings();
+
+    const url = await screen.findByLabelText("Server URL");
+    await user.clear(url);
+    await user.type(url, "http://elsewhere:8096");
+    await user.click(screen.getByRole("button", { name: "Replace key" }));
+
+    const key = screen.getByLabelText("API key");
+    expect(key).toBeEnabled();
+    await user.type(key, "new-secret");
+
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "Reset" }));
+
+    expect(url).toHaveValue("http://jellyfin.local:8096");
+    expect(screen.getByLabelText("API key")).toHaveValue("");
+    expect(screen.getByLabelText("API key")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  });
+
+  it("reports a successful connection with the server's name and version", async () => {
+    const user = userEvent.setup();
+    renderSettings();
+
+    await user.click(
+      await screen.findByRole("button", { name: "Test connection" }),
+    );
+
+    expect(await screen.findByText("Connected to Jellyfin 10.9.11"))
+      .toBeVisible();
+    // The stored key is never in the page, so only the URL is sent.
+    expect(testJellyfin).toHaveBeenCalledWith({
+      url: "http://jellyfin.local:8096",
+    });
+  });
+
+  it("shows the probe's error line when the server cannot be reached", async () => {
+    const user = userEvent.setup();
+    vi.mocked(testJellyfin).mockResolvedValue({
+      ok: false,
+      error: "401 Unauthorized",
+    });
+    renderSettings();
+
+    await user.click(
+      await screen.findByRole("button", { name: "Test connection" }),
+    );
+
+    const line = await screen.findByText("401 Unauthorized");
+    expect(line).toBeVisible();
+    expect(line).toHaveClass("text-danger");
+  });
+
+  it("points the preview at the form's unsaved options", async () => {
+    const user = userEvent.setup();
+    renderSettings();
+
+    const preview = await screen.findByRole("img", {
+      name: "Poster preview for tt0111161",
+    });
+    expect(preview).toHaveAttribute(
+      "src",
+      "/api/preview/poster/tt0111161?trend=1&quality=0&genre=1&rating=1&age=0&rs=avg&lang=en",
+    );
+
+    await user.selectOptions(screen.getByLabelText("Language"), "pl");
+    await user.click(screen.getByRole("checkbox", { name: "Quality tags" }));
+
+    await waitFor(
+      () =>
+        expect(preview).toHaveAttribute(
+          "src",
+          "/api/preview/poster/tt0111161?trend=1&quality=1&genre=1&rating=1&age=0&rs=avg&lang=pl",
+        ),
+      { timeout: 2_000 },
+    );
+  });
+
+  it("replaces a preview that fails to load with a muted placeholder", async () => {
+    renderSettings();
+
+    const preview = await screen.findByRole("img", {
+      name: "Poster preview for tt0111161",
+    });
+
+    fireEvent.error(preview);
+
+    expect(screen.getByText("Preview unavailable")).toBeVisible();
+    expect(screen.queryByRole("img")).not.toBeInTheDocument();
+  });
+});

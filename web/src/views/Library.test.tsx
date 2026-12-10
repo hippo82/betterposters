@@ -114,6 +114,20 @@ describe("Library", () => {
     expect(within(severance).getAllByText("—").length).toBeGreaterThan(0);
   });
 
+  it("shows the proxied Jellyfin cover and blanks it when it fails", async () => {
+    renderLibrary();
+
+    const alien = await screen.findByRole("row", { name: /Alien/ });
+    const cover = within(alien).getByTestId("cover-image");
+    expect(cover).toHaveAttribute("src", "/api/preview/jellyfin/abc123");
+    expect(cover).toHaveAttribute("loading", "lazy");
+
+    fireEvent.error(cover);
+
+    expect(within(alien).getByTestId("cover-fallback")).toBeInTheDocument();
+    expect(within(alien).queryByTestId("cover-image")).not.toBeInTheDocument();
+  });
+
   it("calls the API with q only after the search debounce", async () => {
     // userEvent's own timers deadlock with Vitest's fake clock in this stack
     // (verified on a bare input), so the keystroke is dispatched directly.

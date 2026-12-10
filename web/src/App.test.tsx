@@ -24,6 +24,27 @@ function renderApp() {
 
 const ITEMS_PAYLOAD = { items: [], total: 0, offset: 0, limit: 50 };
 
+const SETTINGS_PAYLOAD = {
+  jellyfin_url: "",
+  jellyfin_api_key_set: false,
+  poster_lang: "en",
+  poster_trend_tags: true,
+  poster_quality_tags: false,
+  poster_show_genre: true,
+  poster_show_rating: true,
+  poster_age_rating: false,
+  poster_rating_source: "avg",
+  update_seasons: true,
+  check_workers: 10,
+  run_interval_minutes: 60,
+  api_rate_limit: 5,
+  api_global_refresh_limit: 20,
+  api_status_rate_limit: 30,
+  auth_fail_limit: 5,
+  auth_lockout_minutes: 10,
+  revision: 0,
+};
+
 function stubFetch() {
   vi.stubGlobal(
     "fetch",
@@ -33,6 +54,8 @@ function stubFetch() {
           JSON.stringify(
             String(input).startsWith("/api/items")
               ? ITEMS_PAYLOAD
+              : String(input).startsWith("/api/settings")
+              ? SETTINGS_PAYLOAD
               : STATUS_PAYLOAD,
           ),
           {
@@ -53,7 +76,7 @@ afterEach(() => {
 });
 
 describe("App", () => {
-  it("renders the three view tabs with Dashboard selected", () => {
+  it("renders the four view tabs with Dashboard selected", () => {
     renderApp();
 
     const tabs = screen.getAllByRole("tab");
@@ -61,12 +84,23 @@ describe("App", () => {
       "Dashboard",
       "Library",
       "Logs",
+      "Settings",
     ]);
     expect(screen.getByRole("tab", { name: "Dashboard" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
     expect(screen.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+  });
+
+  it("opens the settings form as the fourth tab", async () => {
+    const user = userEvent.setup();
+    renderApp();
+
+    await user.click(screen.getByRole("tab", { name: "Settings" }));
+
+    expect(screen.getByRole("heading", { name: "Settings" })).toBeVisible();
+    expect(screen.getByRole("tabpanel")).toHaveAccessibleName("Settings");
   });
 
   it("switches to the Library view on click", async () => {
