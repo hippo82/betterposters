@@ -744,7 +744,7 @@ def main():
         if config.GUI_PORT:
             # load the GUI lazily: with GUI_PORT unset no GUI code runs at all
             from . import logbuf
-            from .gui import GuiDeps, settings_snapshot, start_gui_server
+            from .gui import GuiDeps, start_gui_server
 
             log_buffer = logbuf.LogBuffer()
             # install once, before the server can accept a request
@@ -761,7 +761,6 @@ def main():
                         start_time=START_TIME,
                         db_path=config.DB_PATH,
                         log_buffer=log_buffer,
-                        settings=settings_snapshot(),
                         dist_dir=config.GUI_DIST,
                     )
                 )

@@ -27,6 +27,10 @@ LOG_FILE = os.getenv("LOG_FILE", "")
 
 # --- REST API ("" = API disabled) ---
 API_PORT = os.getenv("API_PORT", "")
+# what /api/info prints as the public API address; env-only, because a reverse
+# proxy terminates the address and the container cannot infer it. A wrong value
+# is a display bug, never a routing one.
+PUBLIC_API_URL = os.getenv("PUBLIC_API_URL", "").rstrip("/")
 API_TOKEN = os.getenv("API_TOKEN", "")
 API_RATE_LIMIT = int(os.getenv("API_RATE_LIMIT", "5") or 5)
 API_GLOBAL_REFRESH_LIMIT = int(os.getenv("API_GLOBAL_REFRESH_LIMIT", "20") or 20)

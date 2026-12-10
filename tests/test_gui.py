@@ -1,12 +1,15 @@
 """Tests for app.gui over real HTTP sockets on the loopback interface.
 
 Level: integration. The unit of interest is the full handler stack - Host
-guard, query parsing, SQLite reads, log-buffer windowing and static-file
-serving - so the server runs for real and ``requests`` is the client. Only the
-collaborators injected through ``GuiDeps`` are fakes; the database and the log
-buffer are the real implementations over ``tmp_path``.
+guard, query parsing, SQLite reads and writes, log-buffer windowing and
+static-file serving - so the server runs for real and ``requests`` is the
+client. Only the collaborators injected through ``GuiDeps`` are fakes; the
+database, the token store and the log buffer are the real implementations over
+``tmp_path``.
 """
 
+import contextlib
+import hashlib
 import http.client
 import http.server
 import threading
@@ -17,13 +20,12 @@ from datetime import datetime, timezone
 import pytest
 import requests
 
-from app import btttr, config, db, gui, jellyfin, logbuf, main, settings
+from app import api, btttr, config, db, gui, jellyfin, logbuf, main, settings, tokens
 from app.posters import options_hash
 
 from tests.support import fetch_all
 
 SECRET_KEY = "real-api-key"
-SECRET_TOKEN = "real-api-token"
 HDR = {"X-Requested-With": "betterposters-gui"}
 REAL_FETCH_POSTER = btttr.fetch_poster
 
@@ -87,18 +89,6 @@ def make_deps(db_path, dist_dir):
         start_time=time.monotonic(),
         db_path=db_path,
         log_buffer=logbuf.LogBuffer(),
-        settings={
-            "server_url": "http://jellyfin.invalid",
-            "run_interval_minutes": 60,
-            "poster_lang": "en",
-            "update_seasons": True,
-            "check_workers": 10,
-            "api_port": None,
-            "gui_port": 8081,
-            "gui_bind": "127.0.0.1",
-            "api_key": SECRET_KEY,
-            "api_token": SECRET_TOKEN,
-        },
         dist_dir=dist_dir,
     )
     deps.calls = run_recorder
@@ -146,6 +136,26 @@ def seed(db_path, *names):
                 for index, name in enumerate(names)
             ],
         )
+    finally:
+        conn.close()
+
+
+def store_settings(db_path, **patch):
+    """Create the schema, store one settings patch and return the snapshot."""
+    conn = db.init_db()
+    try:
+        return settings.save(patch, conn)
+    finally:
+        conn.close()
+
+
+def settings_row(db_path):
+    """Every column of the settings row, for byte-level before/after checks."""
+    conn = db.init_db()
+    try:
+        cursor = conn.execute("SELECT * FROM settings WHERE id = 1")
+        columns = [column[0] for column in cursor.description]
+        return dict(zip(columns, cursor.fetchone()))
     finally:
         conn.close()
 
@@ -226,7 +236,7 @@ def test_server_header_does_not_disclose_the_python_version(client, gui_server):
     assert "Python" not in response.headers["Server"]
 
 
-def test_status_shape_and_settings_redaction(client, gui_server):
+def test_status_shape_and_settings_redaction(client, gui_server, db_path):
     body = client.get(f"{gui_server.url}/api/status", timeout=5).json()
 
     assert set(body) == {"last_result", "progress", "gui_version", "uptime_seconds"}
@@ -234,15 +244,20 @@ def test_status_shape_and_settings_redaction(client, gui_server):
     assert isinstance(body["uptime_seconds"], int)
     assert body["gui_version"] == "dev"  # no built assets in this fixture
 
+    store_settings(
+        db_path,
+        jellyfin_url="http://jellyfin.invalid",
+        jellyfin_api_key=SECRET_KEY,
+        run_interval_minutes=60,
+    )
     response = client.get(f"{gui_server.url}/api/settings", timeout=5)
-    settings = response.json()
+    view = response.json()
 
-    assert settings["api_key"] == "***"
-    assert settings["api_token"] == "***"
     assert SECRET_KEY not in response.text
-    assert SECRET_TOKEN not in response.text
-    assert settings["server_url"] == "http://jellyfin.invalid"
-    assert settings["run_interval_minutes"] == 60
+    assert view["jellyfin_api_key_set"] is True
+    assert "jellyfin_api_key" not in view
+    assert view["jellyfin_url"] == "http://jellyfin.invalid"
+    assert view["run_interval_minutes"] == 60
 
 
 def test_items_route_passes_filters(client, gui_server, db_path):
@@ -589,25 +604,27 @@ def test_symlink_inside_dist_cannot_serve_outside(client, gui_server, tmp_path):
     assert "id=root" in response.text
 
 
-def test_settings_snapshot_reads_config(monkeypatch):
-    monkeypatch.setattr(config, "SERVER_URL", "http://jellyfin.test")
-    monkeypatch.setattr(config, "API_KEY", "key")
-    monkeypatch.setattr(config, "GUI_PORT", "8081")
+def test_settings_snapshot_reads_the_stored_row_not_config(db_path, monkeypatch):
+    """An edited value must win over the environment that seeded it."""
+    monkeypatch.setattr(config, "SERVER_URL", "http://from-env.example")
+    monkeypatch.setattr(config, "API_KEY", "env-key")
+    monkeypatch.setattr(config, "POSTER_LANG", "fr")
+    stored = store_settings(
+        db_path,
+        jellyfin_url="http://from-row.example",
+        jellyfin_api_key="row-key",
+        poster_lang="de",
+    )
 
     snapshot = gui.settings_snapshot()
 
-    assert snapshot["server_url"] == "http://jellyfin.test"
-    assert snapshot["api_key"] == "key"
-    assert snapshot["gui_port"] == 8081
-    assert {
-        "run_interval_minutes",
-        "poster_lang",
-        "update_seasons",
-        "check_workers",
-        "api_port",
-        "api_key",
-        "api_token",
-    } <= set(snapshot)
+    assert snapshot["jellyfin_url"] == "http://from-row.example"
+    assert snapshot["poster_lang"] == "de"
+    assert snapshot["jellyfin_api_key_set"] is True
+    assert snapshot["revision"] == stored.revision == 1
+    assert "jellyfin_api_key" not in snapshot
+    assert "row-key" not in repr(snapshot)
+    assert "env-key" not in repr(snapshot)
 
 
 def test_start_gui_server_serves_status(db_path, tmp_path):
@@ -1116,3 +1133,598 @@ def test_run_does_not_treat_a_string_false_as_force(client, gui_server):
     assert response.status_code == 202
     assert gui_server.deps.calls.wait(2)
     assert gui_server.deps.calls.calls == [(False, "gui")]
+
+
+# --- settings, tokens and info routes --------------------------------------
+
+
+class ProbeResponse:
+    """A scripted Jellyfin response for the connection test."""
+
+    def __init__(self, status_code=200, payload=None, location=None):
+        self.status_code = status_code
+        self.headers = {} if location is None else {"Location": location}
+        self._payload = payload
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("no JSON body")
+        return self._payload
+
+
+class ProbeRecorder:
+    """Stands in for gui.PROBE_SESSION and records every call."""
+
+    def __init__(self, *outcomes):
+        self._outcomes = list(outcomes)
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append({"url": url, **kwargs})
+        if not self._outcomes:
+            raise AssertionError(f"unexpected probe for {url}")
+        outcome = self._outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+@contextlib.contextmanager
+def serving_api():
+    """The real public API handler on loopback, wired to the token store."""
+    deps = types.SimpleNamespace(
+        last_result={},
+        result_snapshot=lambda: {},
+        start_time=time.monotonic(),
+        sync_lock=threading.Lock(),
+        verify_token=tokens.verify,
+        run_once=lambda **kwargs: None,
+    )
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), api.ApiHandler)
+    httpd.deps = deps
+    thread = threading.Thread(
+        target=httpd.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def test_settings_get_names_every_field_and_never_the_key(
+    client, gui_server, db_path, monkeypatch
+):
+    monkeypatch.setattr(config, "SERVER_URL", "http://from-env.example")
+    monkeypatch.setattr(config, "API_KEY", "env-key")
+    monkeypatch.setattr(config, "POSTER_LANG", "fr")
+    store_settings(
+        db_path,
+        jellyfin_url="http://from-row.example",
+        jellyfin_api_key=SECRET_KEY,
+        poster_lang="de",
+    )
+
+    response = client.get(f"{gui_server.url}/api/settings", timeout=5)
+    view = response.json()
+
+    assert response.status_code == 200
+    assert set(view) == {
+        "jellyfin_url",
+        "jellyfin_api_key_set",
+        "poster_lang",
+        "poster_trend_tags",
+        "poster_quality_tags",
+        "poster_show_genre",
+        "poster_show_rating",
+        "poster_age_rating",
+        "poster_rating_source",
+        "update_seasons",
+        "check_workers",
+        "run_interval_minutes",
+        "api_rate_limit",
+        "api_global_refresh_limit",
+        "api_status_rate_limit",
+        "auth_fail_limit",
+        "auth_lockout_minutes",
+        "revision",
+    }
+    # the row, not the environment that seeded it
+    assert view["jellyfin_url"] == "http://from-row.example"
+    assert view["poster_lang"] == "de"
+    assert view["revision"] == 1
+    assert view["jellyfin_api_key_set"] is True
+    assert SECRET_KEY not in response.text
+    assert "env-key" not in response.text
+
+
+def test_patch_changes_only_the_named_column_and_bumps_the_revision(
+    client, gui_server, db_path
+):
+    snapshot = store_settings(
+        db_path,
+        jellyfin_url="http://from-row.example",
+        jellyfin_api_key=SECRET_KEY,
+        check_workers=10,
+    )
+    before = settings_row(db_path)
+
+    response = client.patch(
+        f"{gui_server.url}/api/settings",
+        json={"check_workers": 3},
+        headers=HDR,
+        timeout=5,
+    )
+    view = response.json()
+    after = settings_row(db_path)
+
+    assert response.status_code == 200
+    assert view["check_workers"] == 3
+    assert view["revision"] == snapshot.revision + 1 == before["revision"] + 1
+    unchanged = set(before) - {"check_workers", "revision"}
+    assert {name: before[name] for name in unchanged} == {
+        name: after[name] for name in unchanged
+    }
+    assert after["check_workers"] == 3
+    # the response is the new snapshot, and it still hides the key
+    assert view == client.get(f"{gui_server.url}/api/settings", timeout=5).json()
+    assert SECRET_KEY not in response.text
+
+
+def test_patch_with_an_invalid_value_is_422_and_writes_nothing(
+    client, gui_server, db_path
+):
+    store_settings(db_path, poster_lang="en", check_workers=10)
+    before = settings_row(db_path)
+
+    response = client.patch(
+        f"{gui_server.url}/api/settings",
+        json={"poster_lang": "klingon", "check_workers": 0},
+        headers=HDR,
+        timeout=5,
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {
+        "errors": {
+            "poster_lang": "must be a supported language",
+            "check_workers": "must be at least 1",
+        }
+    }
+    assert settings_row(db_path) == before
+
+
+def test_patch_rejects_an_unknown_field(client, gui_server, db_path):
+    store_settings(db_path)
+    before = settings_row(db_path)
+
+    response = client.patch(
+        f"{gui_server.url}/api/settings",
+        json={"poster_style": "art-deco"},
+        headers=HDR,
+        timeout=5,
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {"errors": {"poster_style": "unknown setting"}}
+    assert settings_row(db_path) == before
+
+
+def test_patch_with_a_blank_key_keeps_the_stored_key(client, gui_server, db_path):
+    stored = store_settings(
+        db_path, jellyfin_url="http://row.example", jellyfin_api_key=SECRET_KEY
+    )
+
+    # A blank key alone is "unchanged": no write and no revision bump.
+    response = client.patch(
+        f"{gui_server.url}/api/settings",
+        json={"jellyfin_api_key": ""},
+        headers=HDR,
+        timeout=5,
+    )
+    assert response.status_code == 200
+    assert response.json()["revision"] == stored.revision
+    assert response.json()["jellyfin_api_key_set"] is True
+
+    # A blank key next to a real change writes only the other field.
+    response = client.patch(
+        f"{gui_server.url}/api/settings",
+        json={"poster_lang": "de", "jellyfin_api_key": ""},
+        headers=HDR,
+        timeout=5,
+    )
+    assert response.status_code == 200
+    assert response.json()["revision"] == stored.revision + 1
+    assert response.json()["jellyfin_api_key_set"] is True
+    assert fetch_all(db_path, "SELECT jellyfin_api_key FROM settings") == [
+        (SECRET_KEY,)
+    ]
+
+    # A non-blank key replaces it, and the new value never appears in the body.
+    response = client.patch(
+        f"{gui_server.url}/api/settings",
+        json={"jellyfin_api_key": "rotated-key"},
+        headers=HDR,
+        timeout=5,
+    )
+    assert response.status_code == 200
+    assert fetch_all(db_path, "SELECT jellyfin_api_key FROM settings") == [
+        ("rotated-key",)
+    ]
+    assert "rotated-key" not in response.text
+
+
+def test_patch_requires_the_custom_header(client, gui_server, db_path):
+    store_settings(db_path, check_workers=10)
+    before = settings_row(db_path)
+
+    response = client.patch(
+        f"{gui_server.url}/api/settings",
+        json={"check_workers": 3},
+        timeout=5,
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {"error": "missing X-Requested-With header"}
+    assert settings_row(db_path) == before
+
+
+def test_patch_on_a_missing_database_is_503(client, gui_server, tmp_path):
+    missing = tmp_path / "missing.db"
+    gui_server.deps.db_path = str(missing)
+
+    response = client.patch(
+        f"{gui_server.url}/api/settings",
+        json={"check_workers": 3},
+        headers=HDR,
+        timeout=5,
+    )
+
+    assert response.status_code == 503
+    assert missing.exists() is False
+
+
+def test_the_jellyfin_probe_uses_the_stored_pair(
+    client, gui_server, db_path, monkeypatch
+):
+    store_settings(
+        db_path,
+        jellyfin_url="http://jellyfin.example",
+        jellyfin_api_key="stored-key",
+    )
+    recorder = ProbeRecorder(
+        ProbeResponse(payload={"ServerName": "Living Room", "Version": "10.10.3"})
+    )
+    monkeypatch.setattr(gui, "PROBE_SESSION", recorder)
+
+    response = client.post(
+        f"{gui_server.url}/api/settings/test-jellyfin", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "name": "Living Room", "version": "10.10.3"}
+    (call,) = recorder.calls
+    assert call["url"] == "http://jellyfin.example/System/Info/Public"
+    assert call["headers"]["Authorization"] == 'MediaBrowser Token="stored-key"'
+    assert call["timeout"] == 5
+    assert call["allow_redirects"] is False
+    assert "stored-key" not in response.text
+
+
+def test_the_jellyfin_probe_tests_a_candidate_pair_without_saving_it(
+    client, gui_server, db_path, monkeypatch
+):
+    stored = store_settings(
+        db_path,
+        jellyfin_url="http://stored.example",
+        jellyfin_api_key="stored-key",
+    )
+    recorder = ProbeRecorder(
+        ProbeResponse(payload={"ServerName": "New", "Version": "1"})
+    )
+    monkeypatch.setattr(gui, "PROBE_SESSION", recorder)
+
+    response = client.post(
+        f"{gui_server.url}/api/settings/test-jellyfin",
+        json={"url": "http://candidate.example/", "api_key": "candidate-key"},
+        headers=HDR,
+        timeout=5,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    (call,) = recorder.calls
+    assert call["url"] == "http://candidate.example/System/Info/Public"
+    assert call["headers"]["Authorization"] == 'MediaBrowser Token="candidate-key"'
+    assert "candidate-key" not in response.text
+    assert fetch_all(
+        db_path, "SELECT jellyfin_url, jellyfin_api_key, revision FROM settings"
+    ) == [("http://stored.example", "stored-key", stored.revision)]
+
+
+@pytest.mark.parametrize(
+    "outcome,expected",
+    [
+        pytest.param(
+            requests.ConnectionError("connection refused"),
+            "ConnectionError",
+            id="unreachable",
+        ),
+        pytest.param(ProbeResponse(status_code=401), "HTTP 401", id="rejected"),
+        pytest.param(ProbeResponse(payload=None), "non-JSON", id="not-json"),
+        pytest.param(ProbeResponse(payload=[1, 2]), "unexpected", id="not-an-object"),
+    ],
+)
+def test_a_failed_probe_is_still_a_200_with_ok_false(
+    client, gui_server, db_path, monkeypatch, outcome, expected
+):
+    store_settings(
+        db_path, jellyfin_url="http://jellyfin.example", jellyfin_api_key=SECRET_KEY
+    )
+    monkeypatch.setattr(gui, "PROBE_SESSION", ProbeRecorder(outcome))
+
+    response = client.post(
+        f"{gui_server.url}/api/settings/test-jellyfin", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is False
+    assert expected in body["error"]
+    assert SECRET_KEY not in response.text
+
+
+def test_the_probe_does_not_follow_a_redirect_to_another_host(
+    client, gui_server, db_path, monkeypatch
+):
+    store_settings(
+        db_path, jellyfin_url="http://jellyfin.example", jellyfin_api_key=SECRET_KEY
+    )
+    recorder = ProbeRecorder(
+        ProbeResponse(status_code=302, location="http://attacker.example/info")
+    )
+    monkeypatch.setattr(gui, "PROBE_SESSION", recorder)
+
+    response = client.post(
+        f"{gui_server.url}/api/settings/test-jellyfin", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": False,
+        "error": "Jellyfin redirected to another host",
+    }
+    assert len(recorder.calls) == 1
+
+
+def test_the_probe_follows_a_same_host_redirect(
+    client, gui_server, db_path, monkeypatch
+):
+    store_settings(
+        db_path, jellyfin_url="http://jellyfin.example", jellyfin_api_key=SECRET_KEY
+    )
+    recorder = ProbeRecorder(
+        ProbeResponse(status_code=302, location="/System/Info/Public?moved=1"),
+        ProbeResponse(payload={"ServerName": "S", "Version": "2"}),
+    )
+    monkeypatch.setattr(gui, "PROBE_SESSION", recorder)
+
+    body = client.post(
+        f"{gui_server.url}/api/settings/test-jellyfin", headers=HDR, timeout=5
+    ).json()
+
+    assert body["ok"] is True
+    assert [call["url"] for call in recorder.calls] == [
+        "http://jellyfin.example/System/Info/Public",
+        "http://jellyfin.example/System/Info/Public?moved=1",
+    ]
+
+
+def test_the_probe_without_configuration_reports_it(
+    client, gui_server, db_path, monkeypatch
+):
+    store_settings(db_path, jellyfin_url="", jellyfin_api_key="")
+    recorder = ProbeRecorder()  # any request would fail the test
+    monkeypatch.setattr(gui, "PROBE_SESSION", recorder)
+
+    body = client.post(
+        f"{gui_server.url}/api/settings/test-jellyfin", headers=HDR, timeout=5
+    ).json()
+
+    assert body == {"ok": False, "error": "Jellyfin URL is not configured"}
+    assert recorder.calls == []
+
+
+def test_token_create_returns_the_plaintext_once_and_the_list_omits_it(
+    client, gui_server, token_store, db_path
+):
+    response = client.post(
+        f"{gui_server.url}/api/tokens",
+        json={"name": "  home-assistant  "},
+        headers=HDR,
+        timeout=5,
+    )
+    created = response.json()
+
+    assert response.status_code == 201
+    assert created["name"] == "home-assistant"
+    assert created["source"] == "gui"
+    assert created["revoked_at"] is None
+    assert created["prefix"] == created["token"][:8]
+    assert fetch_all(
+        db_path, "SELECT token_hash FROM api_tokens WHERE id = ?", (created["id"],)
+    ) == [(hashlib.sha256(created["token"].encode()).hexdigest(),)]
+
+    listing = client.get(f"{gui_server.url}/api/tokens", timeout=5)
+    rows = listing.json()
+
+    assert listing.status_code == 200
+    assert [row["id"] for row in rows] == [created["id"]]
+    assert set(rows[0]) == {
+        "id",
+        "name",
+        "prefix",
+        "source",
+        "created_at",
+        "last_used_at",
+        "revoked_at",
+    }
+    assert created["token"] not in listing.text
+    assert "token_hash" not in listing.text
+
+
+@pytest.mark.parametrize(
+    "payload,message",
+    [
+        pytest.param({}, "must be text", id="missing"),
+        pytest.param({"name": ""}, "must not be empty", id="empty"),
+        pytest.param({"name": "   "}, "must not be empty", id="blank"),
+        pytest.param({"name": 7}, "must be text", id="not-text"),
+        pytest.param(
+            {"name": "x" * 101}, "must be at most 100 characters", id="too-long"
+        ),
+    ],
+)
+def test_token_create_rejects_an_invalid_name(
+    client, gui_server, token_store, db_path, payload, message
+):
+    response = client.post(
+        f"{gui_server.url}/api/tokens",
+        json=payload,
+        headers=HDR,
+        timeout=5,
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {"errors": {"name": message}}
+    assert fetch_all(db_path, "SELECT COUNT(*) FROM api_tokens") == [(0,)]
+
+
+def test_token_routes_require_the_custom_header(client, gui_server, token_store):
+    created = client.post(
+        f"{gui_server.url}/api/tokens", json={"name": "ci"}, timeout=5
+    )
+    revoked = client.delete(f"{gui_server.url}/api/tokens/anything", timeout=5)
+
+    assert created.status_code == 400
+    assert revoked.status_code == 400
+
+
+def test_token_list_on_a_missing_database_is_503(client, gui_server, tmp_path):
+    missing = tmp_path / "missing.db"
+    gui_server.deps.db_path = str(missing)
+
+    response = client.get(f"{gui_server.url}/api/tokens", timeout=5)
+
+    assert response.status_code == 503
+    assert missing.exists() is False
+
+
+def test_a_revoked_token_is_204_then_401_on_the_public_api(
+    client, gui_server, token_store
+):
+    created = client.post(
+        f"{gui_server.url}/api/tokens",
+        json={"name": "automation"},
+        headers=HDR,
+        timeout=5,
+    ).json()
+    auth = {"X-API-Token": created["token"]}
+
+    with serving_api() as api_url:
+        assert (
+            client.get(f"{api_url}/status", headers=auth, timeout=5).status_code == 200
+        )
+
+        response = client.delete(
+            f"{gui_server.url}/api/tokens/{created['id']}", headers=HDR, timeout=5
+        )
+        assert response.status_code == 204
+        assert response.content == b""
+
+        assert (
+            client.get(f"{api_url}/status", headers=auth, timeout=5).status_code == 401
+        )
+
+    rows = client.get(f"{gui_server.url}/api/tokens", timeout=5).json()
+    assert rows[0]["revoked_at"] is not None
+    assert tokens.verify(created["token"]) is False
+
+
+def test_revoking_an_unknown_or_revoked_token_is_404(
+    client, gui_server, token_store, db_path
+):
+    unknown = client.delete(f"{gui_server.url}/api/tokens/nope", headers=HDR, timeout=5)
+    assert unknown.status_code == 404
+    assert unknown.json() == {"error": "token not found"}
+
+    created = client.post(
+        f"{gui_server.url}/api/tokens",
+        json={"name": "twice"},
+        headers=HDR,
+        timeout=5,
+    ).json()
+    assert (
+        client.delete(
+            f"{gui_server.url}/api/tokens/{created['id']}", headers=HDR, timeout=5
+        ).status_code
+        == 204
+    )
+    again = client.delete(
+        f"{gui_server.url}/api/tokens/{created['id']}", headers=HDR, timeout=5
+    )
+    assert again.status_code == 404
+    assert fetch_all(
+        db_path, "SELECT COUNT(*) FROM api_tokens WHERE revoked_at IS NULL"
+    ) == [(0,)]
+
+
+def test_info_uses_public_api_url_and_masks_the_token(
+    client, gui_server, token_store, monkeypatch
+):
+    monkeypatch.setattr(config, "PUBLIC_API_URL", "https://posters.example/api/")
+    monkeypatch.setattr(config, "API_PORT", "9999")
+    created = client.post(
+        f"{gui_server.url}/api/tokens",
+        json={"name": "docs"},
+        headers=HDR,
+        timeout=5,
+    ).json()
+
+    response = client.get(f"{gui_server.url}/api/info", timeout=5)
+    body = response.json()
+
+    assert response.status_code == 200
+    assert body["public_api_url"] == "https://posters.example/api"
+    assert body["gui_url"] == gui_server.url
+    assert body["gui_version"] == "dev"
+    assert isinstance(body["uptime_seconds"], int)
+    examples = body["curl_examples"]
+    assert set(examples) == {"status", "metrics", "refresh"}
+    assert examples["status"] == (
+        'curl -s -H "X-API-Token: <token>" https://posters.example/api/status'
+    )
+    assert examples["refresh"].startswith("curl -s -X POST")
+    for command in examples.values():
+        assert "<token>" in command
+        assert "https://posters.example/api" in command
+        assert created["token"] not in command
+    assert created["token"] not in response.text
+
+
+def test_info_falls_back_to_the_request_host_and_api_port(
+    client, gui_server, monkeypatch
+):
+    monkeypatch.setattr(config, "PUBLIC_API_URL", "")
+    monkeypatch.setattr(config, "API_PORT", "9123")
+
+    body = client.get(f"{gui_server.url}/api/info", timeout=5).json()
+
+    assert body["public_api_url"] == "http://127.0.0.1:9123"
+    assert body["curl_examples"]["status"] == (
+        'curl -s -H "X-API-Token: <token>" http://127.0.0.1:9123/status'
+    )

@@ -10,7 +10,13 @@ Routes (all guarded by the ``Host`` allowlist, except ``/health``):
   GET /api/status    last run, live progress, SPA build date, uptime
   GET /api/items     paged search over the ``posters`` table
   GET /api/logs      log entries newer than ``after`` (bounded ring)
-  GET /api/settings  effective configuration, secrets redacted
+  GET /api/settings  the stored configuration, the key as a boolean
+  PATCH /api/settings  partial update; 422 with per-field errors (custom header)
+  POST /api/settings/test-jellyfin  probe the URL/key (custom header required)
+  GET /api/tokens    the token list, without hashes
+  POST /api/tokens   issue a token; the plaintext is returned once (custom header)
+  DELETE /api/tokens/{id}  revoke one token, 204 (custom header required)
+  GET /api/info      public URLs, versions and masked curl examples
   POST /api/run      start one run in a daemon thread (custom header required)
   POST /api/items/{id}/refresh  force-refresh one item (custom header required)
   GET /<anything>    a file from ``GUI_DIST``, or ``index.html`` for the SPA
@@ -22,8 +28,12 @@ Configuration (in config.py):
   GUI_ALLOWED_HOSTS   comma-separated Host allowlist; anything else gets 421
   GUI_DEV_ORIGIN      reserved for the mutating routes and the vite dev server
 
-The two mutating routes require ``X-Requested-With: betterposters-gui`` and,
-when ``Origin`` is present, the GUI's own origin or a ``GUI_DEV_ORIGIN`` entry.
+The mutating routes - the settings PATCH, the token POST and DELETE, and the
+Jellyfin probe (whose body may name a key) - also require ``X-Requested-With:
+betterposters-gui`` and, when ``Origin`` is present, the GUI's own origin or a
+``GUI_DEV_ORIGIN`` entry. The probe reads the stored row when the body names no
+value, follows redirects only within the configured host, and answers
+``{"ok": false}`` instead of raising when the server is unreachable.
 """
 
 from __future__ import annotations
@@ -35,28 +45,40 @@ import mimetypes
 import sqlite3
 import threading
 import time
+from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
 
-from . import config, db, logbuf
+import requests
+
+from . import config, db, logbuf, settings, tokens
 from .net import is_loopback
+from .settings import Settings
 
 logger = logging.getLogger(__name__)
 
-REDACTED = "***"
-_SECRET_SETTINGS = ("api_key", "api_token")
 _MUTATION_HEADER = "X-Requested-With"
 _MUTATION_VALUE = "betterposters-gui"
 _RETRY_PREFIX = "/api/items/"
 _RETRY_SUFFIX = "/refresh"
 _MAX_BODY = 64 * 1024
+_PROBE_TIMEOUT = 5.0
+_MAX_PROBE_REDIRECTS = 3
+_PROBE_REDIRECTS = frozenset({301, 302, 303, 307, 308})
+_MASKED_TOKEN = "<token>"
 _BUILD_HINT = (
     "The web GUI has not been built.\n"
     "Run `pnpm --dir web build` and point GUI_DIST at its output "
     "(default: gui_dist next to main.py).\n"
 )
+
+_SETTINGS_FIELDS: tuple[str, ...] = tuple(field.name for field in fields(Settings))
+_KEY_FIELD = "jellyfin_api_key"
+
+# Seam for the probe tests: the same session the production route uses.
+PROBE_SESSION = requests.Session()
 
 
 class GuiDeps:
@@ -73,7 +95,6 @@ class GuiDeps:
         start_time: float | None = None,
         db_path: str | None = None,
         log_buffer: logbuf.LogBuffer | None = None,
-        settings: dict[str, Any] | None = None,
         dist_dir: str | None = None,
         retry_async: bool = True,  # tests set False; production never does
     ) -> None:
@@ -87,28 +108,25 @@ class GuiDeps:
         self.start_time = start_time if start_time is not None else time.monotonic()
         self.db_path = db_path if db_path is not None else config.DB_PATH
         self.log_buffer = log_buffer if log_buffer is not None else logbuf.LogBuffer()
-        self.settings = settings if settings is not None else {}
         self.dist_dir = dist_dir if dist_dir is not None else config.GUI_DIST
 
 
 def settings_snapshot() -> dict[str, Any]:
-    """The effective configuration for the read-only settings view.
+    """The stored configuration for the settings view.
 
-    The snapshot is in-process only; :func:`_public_settings` replaces the
-    secrets with ``***`` at the HTTP boundary, so no route can leak them.
+    Read from the live snapshot, never from ``config``: the environment only
+    seeds the row on a fresh install, so an edited value must survive a restart
+    without the environment overriding it in the console. The Jellyfin key is
+    replaced by a boolean (``jellyfin_api_key_set``), so no route can leak it;
+    ``revision`` is included because a client uses it to detect a concurrent
+    save.
     """
-    return {
-        "server_url": config.SERVER_URL,
-        "run_interval_minutes": config.RUN_INTERVAL_MINUTES,
-        "poster_lang": config.POSTER_LANG,
-        "update_seasons": config.UPDATE_SEASONS,
-        "check_workers": config.CHECK_WORKERS,
-        "api_port": _port_number(config.API_PORT),
-        "gui_port": _port_number(config.GUI_PORT),
-        "gui_bind": config.GUI_BIND,
-        "api_key": config.API_KEY,
-        "api_token": config.API_TOKEN,
+    snapshot = settings.current()
+    payload: dict[str, Any] = {
+        name: getattr(snapshot, name) for name in _SETTINGS_FIELDS if name != _KEY_FIELD
     }
+    payload[f"{_KEY_FIELD}_set"] = settings.secret_set()
+    return payload
 
 
 def _port_number(value: Any) -> int | None:
@@ -118,12 +136,127 @@ def _port_number(value: Any) -> int | None:
         return None
 
 
-def _public_settings(settings: dict[str, Any]) -> dict[str, Any]:
-    """A copy of ``settings`` with the Jellyfin key and API token redacted."""
-    payload = dict(settings)
-    for name in _SECRET_SETTINGS:
-        payload[name] = REDACTED
-    return payload
+def _connect_write(path: str) -> sqlite3.Connection:
+    """Open an existing database for writing; never create a missing file."""
+    if not Path(path).is_file():
+        raise sqlite3.OperationalError("no database at the configured path")
+    return sqlite3.connect(path, timeout=5)
+
+
+def _token_id(path: str) -> str | None:
+    """``/api/tokens/<id>`` -> ``<id>``; anything else -> ``None``."""
+    prefix = "/api/tokens/"
+    if not path.startswith(prefix):
+        return None
+    raw = path[len(prefix) :]
+    if not raw or "/" in raw:
+        return None
+    return unquote(raw)
+
+
+def _token_name_error(name: Any) -> str | None:
+    if not isinstance(name, str):
+        return "must be text"
+    if not name.strip():
+        return "must not be empty"
+    if len(name.strip()) > 100:
+        return "must be at most 100 characters"
+    return None
+
+
+def _origin(url: str) -> tuple[str, str] | None:
+    """``(scheme, netloc)`` lower-cased, or ``None`` for an unusable URL."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:  # malformed IPv6 literal
+        return None
+    if not parts.scheme or not parts.netloc:
+        return None
+    return parts.scheme.lower(), parts.netloc.lower()
+
+
+def _probe_error(exc: Exception) -> str:
+    """A short message for the form; the key is never part of an exception."""
+    return f"{type(exc).__name__}: {exc}"[:200]
+
+
+def _jellyfin_probe(url: str, api_key: str) -> dict[str, Any]:
+    """Probe ``GET /System/Info/Public``; a result dict, never an exception.
+
+    Redirects are not followed automatically: a 3xx is followed only when it
+    stays on the configured host, because the probe must not become a request to
+    a host the operator never named. The API key travels in the auth header and
+    never appears in an error message.
+    """
+    base = url.rstrip("/")
+    if not base:
+        return {"ok": False, "error": "Jellyfin URL is not configured"}
+    problem = settings.validate({"jellyfin_url": base}).get("jellyfin_url")
+    if problem:
+        return {"ok": False, "error": f"Jellyfin URL {problem}"}
+
+    target = f"{base}/System/Info/Public"
+    origin = _origin(target)
+    headers = {
+        "Authorization": f'MediaBrowser Token="{api_key}"',
+        "accept": "application/json",
+    }
+    response = None
+    for _ in range(_MAX_PROBE_REDIRECTS + 1):
+        try:
+            response = PROBE_SESSION.get(
+                target,
+                headers=headers,
+                timeout=_PROBE_TIMEOUT,
+                allow_redirects=False,
+            )
+        except requests.exceptions.RequestException as exc:
+            return {"ok": False, "error": _probe_error(exc)}
+        location = response.headers.get("Location")
+        if response.status_code in _PROBE_REDIRECTS and location:
+            following = urljoin(target, location)
+            if origin is None or _origin(following) != origin:
+                return {"ok": False, "error": "Jellyfin redirected to another host"}
+            target = following
+            continue
+        break
+    else:
+        return {"ok": False, "error": "Jellyfin redirected too many times"}
+
+    if response.status_code != 200:
+        return {"ok": False, "error": f"Jellyfin returned HTTP {response.status_code}"}
+    try:
+        info = response.json()
+    except ValueError:
+        return {"ok": False, "error": "Jellyfin returned a non-JSON response"}
+    if not isinstance(info, dict):
+        return {"ok": False, "error": "Jellyfin returned an unexpected response"}
+    return {
+        "ok": True,
+        "name": info.get("ServerName"),
+        "version": info.get("Version"),
+    }
+
+
+def _public_api_url(host: str) -> str:
+    """``PUBLIC_API_URL`` when set, else this Host with ``API_PORT``.
+
+    The GUI and the API normally listen on different ports, so the request's own
+    port is replaced rather than reused. With no ``API_PORT`` the API is off and
+    only ``PUBLIC_API_URL`` can describe it; the Host is then the best answer.
+    """
+    if config.PUBLIC_API_URL:
+        return config.PUBLIC_API_URL.rstrip("/")
+    api_port = _port_number(config.API_PORT)
+    base = host if api_port is None else _strip_port(host)
+    if not base:
+        return ""
+    return f"http://{base}" if api_port is None else f"http://{base}:{api_port}"
+
+
+def _curl_example(base: str, endpoint: str, *, post: bool = False) -> str:
+    method = "-X POST " if post else ""
+    return f'curl -s {method}-H "X-API-Token: {_MASKED_TOKEN}" {base}{endpoint}'
 
 
 def _strip_port(host: str) -> str:
@@ -330,6 +463,12 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_empty(self, code: int) -> None:
+        """A bodiless response (204); a 204 must not carry a JSON payload."""
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _guard(self) -> bool:
         """The Host allowlist applies to every route, static files included."""
         if _host_allowed(self.headers.get("Host")):
@@ -391,6 +530,10 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             self._handle_logs(query)
         elif path == "/api/settings":
             self._handle_settings()
+        elif path == "/api/tokens":
+            self._handle_tokens_list()
+        elif path == "/api/info":
+            self._handle_info()
         elif path == "/api" or path.startswith("/api/"):
             self._send(404, {"error": "not found"})
         else:
@@ -457,7 +600,134 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         )
 
     def _handle_settings(self) -> None:
-        self._send(200, _public_settings(self.deps.settings))
+        self._send(200, settings_snapshot())
+
+    def _handle_settings_patch(self) -> None:
+        """Partial update; a rejected patch writes nothing and returns 422."""
+        if not self._mutation_guard():
+            return
+        payload = self._read_json()
+        if payload is None:
+            return
+        try:
+            conn = _connect_write(self.deps.db_path)
+        except sqlite3.Error:
+            self._send(503, {"error": "database unavailable"})
+            return
+        try:
+            settings.save(payload, conn)
+        except settings.SettingsError as exc:
+            self._send(422, {"errors": exc.errors})
+            return
+        except sqlite3.Error:
+            logger.exception("Could not store the settings")
+            self._send(503, {"error": "database unavailable"})
+            return
+        finally:
+            conn.close()
+        self._send(200, settings_snapshot())
+
+    def _handle_test_jellyfin(self) -> None:
+        """Probe the URL/key in the body, or the stored pair; always 200."""
+        if not self._mutation_guard():
+            return
+        payload = self._read_json()
+        if payload is None:
+            return
+        stored = settings.current()
+        url = payload.get("url") or stored.jellyfin_url
+        api_key = payload.get("api_key") or stored.jellyfin_api_key
+        if not isinstance(url, str):
+            self._send(200, {"ok": False, "error": "url must be text"})
+            return
+        if not isinstance(api_key, str):
+            self._send(200, {"ok": False, "error": "api_key must be text"})
+            return
+        self._send(200, _jellyfin_probe(url.strip(), api_key))
+
+    def _handle_tokens_list(self) -> None:
+        try:
+            conn = _connect_read_only(self.deps.db_path)
+        except sqlite3.Error:
+            self._send(503, {"error": "database unavailable"})
+            return
+        try:
+            rows = tokens.list_tokens(conn)
+        except sqlite3.Error:
+            self._send(503, {"error": "database unavailable"})
+            return
+        finally:
+            conn.close()
+        self._send(200, rows)
+
+    def _handle_token_create(self) -> None:
+        if not self._mutation_guard():
+            return
+        payload = self._read_json()
+        if payload is None:
+            return
+        name = payload.get("name")
+        problem = _token_name_error(name)
+        if problem is not None:
+            self._send(422, {"errors": {"name": problem}})
+            return
+        try:
+            conn = _connect_write(self.deps.db_path)
+        except sqlite3.Error:
+            self._send(503, {"error": "database unavailable"})
+            return
+        try:
+            row, plaintext = tokens.create(conn, name.strip())
+        except sqlite3.Error:
+            logger.exception("Could not create an API token")
+            self._send(503, {"error": "database unavailable"})
+            return
+        finally:
+            conn.close()
+        # The only response that ever carries the plaintext.
+        self._send(201, {**row, "token": plaintext})
+
+    def _handle_token_revoke(self, token_id: str) -> None:
+        if not self._mutation_guard():
+            return
+        self._discard_body()
+        try:
+            conn = _connect_write(self.deps.db_path)
+        except sqlite3.Error:
+            self._send(503, {"error": "database unavailable"})
+            return
+        try:
+            revoked = tokens.revoke(token_id, conn)
+        except sqlite3.Error:
+            logger.exception("Could not revoke API token %s", token_id)
+            self._send(503, {"error": "database unavailable"})
+            return
+        finally:
+            conn.close()
+        if not revoked:
+            # Unknown id, or a token that was already revoked: the request did
+            # not change anything, and saying 204 would claim it did.
+            self._send(404, {"error": "token not found"})
+            return
+        self._send_empty(204)
+
+    def _handle_info(self) -> None:
+        host = self.headers.get("Host") or ""
+        api_url = _public_api_url(host)
+        self._send(
+            200,
+            {
+                "public_api_url": api_url,
+                "gui_url": f"http://{host}" if host else "",
+                "gui_version": _gui_version(self.deps.dist_dir),
+                "uptime_seconds": max(0, int(time.monotonic() - self.deps.start_time)),
+                "curl_examples": {
+                    "status": _curl_example(api_url, "/status"),
+                    "metrics": _curl_example(api_url, "/metrics"),
+                    "refresh": _curl_example(api_url, "/refresh", post=True),
+                },
+            },
+        )
 
     def _mutation_guard(self) -> bool:
         """Host allowlist, then the CSRF header, then a same-origin check."""
@@ -651,6 +921,12 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/run":
             self._handle_run()
             return
+        if path == "/api/settings/test-jellyfin":
+            self._handle_test_jellyfin()
+            return
+        if path == "/api/tokens":
+            self._handle_token_create()
+            return
         item_id = _retry_item_id(path)
         if item_id is not None:
             self._handle_retry(item_id)
@@ -658,9 +934,20 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         # every other POST keeps the read-only server's 405 + connection close
         self._method_not_allowed()
 
-    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_HEAD = do_TRACE = (
-        _method_not_allowed
-    )
+    def do_PATCH(self) -> None:
+        if urlsplit(self.path).path == "/api/settings":
+            self._handle_settings_patch()
+            return
+        self._method_not_allowed()
+
+    def do_DELETE(self) -> None:
+        token_id = _token_id(urlsplit(self.path).path)
+        if token_id is not None:
+            self._handle_token_revoke(token_id)
+            return
+        self._method_not_allowed()
+
+    do_PUT = do_OPTIONS = do_HEAD = do_TRACE = _method_not_allowed
 
 
 def start_gui_server(
