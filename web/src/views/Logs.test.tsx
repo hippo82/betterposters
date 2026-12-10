@@ -54,6 +54,7 @@ function report(overrides: Partial<LogsResponse> = {}): LogsResponse {
  */
 function fakeServer(initial: LogEntry[]): {
   restart: (entries: LogEntry[]) => void;
+  append: (log: LogEntry) => void;
   afters: () => (number | undefined)[];
 } {
   let epoch = "epoch-a";
@@ -74,6 +75,10 @@ function fakeServer(initial: LogEntry[]): {
     restart(entries) {
       epoch = "epoch-b";
       ring = entries;
+    },
+    /** A live line inside the current epoch, without touching the ids' owner. */
+    append(log) {
+      ring = [...ring, log];
     },
     afters: () => vi.mocked(getLogs).mock.calls.map((call) => call[0]?.after),
   };
@@ -454,6 +459,43 @@ describe("Logs", () => {
     expect(screen.getByText("Autoscroll paused")).toBeVisible();
     expect(screen.queryByRole("button", { name: /jump to latest/ }))
       .not.toBeInTheDocument();
+  });
+
+  it("keeps a paused reader's baseline across a restart, then counts real arrivals again", async () => {
+    vi.useFakeTimers();
+    const server = fakeServer([entry(1), entry(2), entry(3)]);
+
+    renderLogs();
+    await advance(0);
+
+    const pane = screen.getByRole("log");
+    mockScroll(pane, { scrollHeight: 1_000, clientHeight: 400 });
+    fireEvent.scroll(pane);
+    expect(screen.getByText("Autoscroll paused")).toBeVisible();
+
+    server.restart([
+      entry(1, { message: "B 1" }),
+      entry(2, { message: "B 2" }),
+      entry(3, { message: "B 3" }),
+      entry(4, { message: "B 4" }),
+      entry(5, { message: "B 5" }),
+    ]);
+    await advance(2_000);
+
+    // The operator was already paused; the re-read of the new ring is a
+    // baseline, so its five lines are not five arrivals to report.
+    expect(screen.getAllByTestId("log-line")).toHaveLength(5);
+    expect(screen.getByText("Autoscroll paused")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /jump to latest/ }))
+      .not.toBeInTheDocument();
+
+    server.append(entry(6, { message: "B 6" }));
+    await advance(2_000);
+
+    // ...and the baseline flag was cleared, so the next line does count.
+    expect(lastQuery()?.after).toBe(5);
+    expect(screen.getByRole("button", { name: /1 new line — jump to latest/ }))
+      .toBeVisible();
   });
 
   it("caps the client buffer at 2000 lines and drops the oldest", async () => {
