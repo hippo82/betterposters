@@ -11,6 +11,8 @@ rather than a file copy: a writer may hold a transaction open while the snapshot
 is taken, and the copy must contain every committed row and nothing else.
 """
 
+import logging
+import os
 import sqlite3
 import stat
 import types
@@ -308,6 +310,40 @@ def test_a_part_file_is_neither_listed_nor_counted(db_path, monkeypatch):
     assert len(rows) == 5
     assert all(".part" not in row["name"] for row in rows)
     assert crashed.read_bytes() == b"half a database"
+
+
+def test_a_stale_part_file_is_swept_by_the_next_create(db_path, monkeypatch, caplog):
+    """A hard kill leaves a ``.part`` no listing and no retention count can see.
+
+    Age is the only safe test: a copy in flight (or another request's
+    reservation) is seconds old and must survive.
+    """
+    make_db()
+    seed_clock(monkeypatch)
+    directory = backup.backup_dir()
+    stale = directory / f"betterposters-20260101-000000{backup._PART_SUFFIX}"
+    stale.write_bytes(b"half a database")
+    old = datetime.now(timezone.utc) - timedelta(hours=2)
+    os.utime(stale, (old.timestamp(), old.timestamp()))
+
+    with caplog.at_level(logging.INFO):
+        backup.create()
+
+    assert stale.exists() is False
+    assert stale.name in caplog.text
+
+
+def test_a_fresh_part_file_is_left_alone(db_path, monkeypatch):
+    """The sweep must not steal the reservation of a copy running right now."""
+    make_db()
+    seed_clock(monkeypatch)
+    directory = backup.backup_dir()
+    running = directory / f"betterposters-20260101-000000{backup._PART_SUFFIX}"
+    running.write_bytes(b"a copy in flight")
+
+    backup.create()
+
+    assert running.read_bytes() == b"a copy in flight"
 
 
 def test_the_snapshot_is_published_only_after_the_copy(db_path, monkeypatch):

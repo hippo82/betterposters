@@ -202,7 +202,10 @@ def settings_snapshot() -> dict[str, Any]:
     payload: dict[str, Any] = {
         name: getattr(snapshot, name) for name in _SETTINGS_FIELDS if name != _KEY_FIELD
     }
-    payload[f"{_KEY_FIELD}_set"] = settings.secret_set()
+    # From the snapshot already in hand: ``settings.secret_set()`` would re-read
+    # ``current()``, and a save landing between the two reads would hand out a
+    # view whose fields and "configured" flag come from different revisions.
+    payload[f"{_KEY_FIELD}_set"] = bool(snapshot.jellyfin_api_key)
     return payload
 
 
@@ -735,6 +738,18 @@ class PreviewCache:
             self._entries.clear()
             self._total = 0
 
+    def clear_kind(self, kind: str) -> None:
+        """Drop every entry of one kind, keeping the others.
+
+        The Jellyfin covers are keyed by the settings revision, which a run does
+        not bump: without this, a poster the run just uploaded would be served
+        from the cache until its TTL expired. The btttr previews are keyed by the
+        options hash alone and are cheap to keep.
+        """
+        with self._lock:
+            for key in [key for key in self._entries if key[0] == kind]:
+                self._total -= len(self._entries.pop(key)[2])
+
 
 # Process-wide: the console polls a handful of images, and the cache is what
 # keeps a settings preview from hitting btttr.cc on every keystroke.
@@ -1034,6 +1049,14 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             return
         if not isinstance(api_key, str):
             self._send(200, {"ok": False, "error": "api_key must be text"})
+            return
+        # The same rule the settings form enforces, applied here as well: a key
+        # seeded from the environment bypasses ``save()``, and ``requests`` puts
+        # the header value into ``InvalidHeader``'s message - which this route
+        # would hand straight back to the browser and into the log.
+        key_problem = settings.validate({_KEY_FIELD: api_key}).get(_KEY_FIELD)
+        if key_problem:
+            self._send(200, {"ok": False, "error": f"Jellyfin API key {key_problem}"})
             return
         self._send(200, _jellyfin_probe(url.strip(), api_key))
 

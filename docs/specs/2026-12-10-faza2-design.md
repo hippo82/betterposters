@@ -212,8 +212,9 @@ header/origin check; previews and `/api/info` are read-only.
 1. **The app must boot without Jellyfin credentials when the GUI is on.** `main()` keeps
    `sys.exit(1)` only for a GUI-less CLI start. With `GUI_PORT` set it logs one warning, starts
    the servers, and every `run_once` until configuration exists returns early with
-   `errors: 1` and the reason "Jellyfin is not configured" — no DB writes, no pruning. `init_db()`
-   runs in `main()` before the servers start, so the settings row exists before the first request.
+   `errors: 0` plus `error_reason: "Jellyfin is not configured"` — no DB writes, no pruning.
+   `init_db()` runs in `main()` before the servers start, so the settings row exists before the
+   first request.
 2. **The snapshot is threaded explicitly, not pinned globally.** `run_once` captures
    `settings.current()` once and passes a `cfg` argument into `jellyfin`, `btttr` and
    `update_item`; each accepts `cfg=None` and falls back to `current()`, which keeps every
@@ -230,8 +231,14 @@ header/origin check; previews and `/api/info` are read-only.
    token per 60 s (in-memory gate), so an authenticated request is not a DB write each time.
 5. **The legacy `options_hash` is computed from the seeded values**, including the seeded
    `poster_lang` — never a hardcoded `en`. That is what keeps a Polish or German install from
-   re-uploading its whole library on upgrade. A `POSTER_LANG` change during the upgrade is a
-   real option change and does refresh, correctly.
+   re-uploading its whole library on upgrade. The flip side: a `POSTER_LANG` change made *as
+   part of the upgrade* does not reach the existing posters. The backfill stamps the rows with
+   the hash of the language the seeding just stored (the new one), so every row looks generated
+   with the current options and the run skips it — the library keeps the posters it had. The
+   path out is self-correcting: a row with no `image_tag` was never stamped and heals on its
+   first run, any later change of a poster option in the console produces a hash the stamped
+   rows do not match (so the whole library refreshes once), and a forced run
+   (`python main.py --force`, or the console's Force refresh) refetches everything regardless.
 6. **Backups live in `BACKUP_DIR`**, defaulting to `<dirname(DB_PATH)>/backups`, i.e.
    `/app/data/backups` in the image, inside the existing `./data` bind mount. Add the variable
    to `.env.example`; no new volume.

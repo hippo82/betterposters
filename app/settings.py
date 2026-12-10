@@ -250,8 +250,24 @@ def _field_error(name: str, value: object) -> str | None:
         return None if value in LANGUAGES else "must be a supported language"
     if name == "poster_rating_source":
         return None if value in RATING_SOURCES else "must be a supported rating source"
-    # jellyfin_api_key: any text is acceptable; "" means "unchanged" and save()
-    # skips it, so this layer does not report it as an error.
+    if name == _API_KEY:
+        return _api_key_error(value)
+    # Any other text field accepts any text.
+    return None
+
+
+def _api_key_error(value: str) -> str | None:
+    """Reject a key ``requests`` would quote back, and an HTTP header cannot carry.
+
+    ``requests`` raises ``InvalidHeader`` with the offending *header value* in
+    its message, and the console's connection probe turns an exception into
+    ``{"error": ...}`` - so a key holding a control character would be echoed to
+    the browser and into the log. Refusing it at the boundary, before it can be
+    stored, is what closes that path. A tab or a newline here is never part of a
+    real Jellyfin key; ``""`` still means "leave the stored key alone".
+    """
+    if not value.isprintable():
+        return "must not contain control characters"
     return None
 
 

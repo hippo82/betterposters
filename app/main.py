@@ -48,6 +48,12 @@ _logging_configured = False
 # Published as the reason of a run that could not start: the console shows it
 # until a URL and an API key are stored.
 UNCONFIGURED = "Jellyfin is not configured"
+# The other two ways a run stops before the item loop. Each one is published as
+# the result's ``error_reason``: no item failed, and the reason would otherwise
+# die with the run, because the console renders ``progress.reason`` only while a
+# run is in flight.
+LIBRARY_UNREACHABLE = "Jellyfin library unreachable"
+TAG_FETCH_FAILED = "Jellyfin tag fetch failed"
 
 
 def _setup_logging():
@@ -124,6 +130,10 @@ last_result = {
     "updated_series": None,
     "skipped_series": None,
     "errors_series": None,
+    # Why a run that could never start did not start; null after a run that ran.
+    # A run that fails this way reports zero item errors, so this is the only
+    # place the reason survives it.
+    "error_reason": None,
     "last_run": None,
     "next_run_at": None,
     "duration_seconds": None,
@@ -154,7 +164,14 @@ def _interval_minutes() -> int:
     return max(1, settings.current().run_interval_minutes)
 
 
-def _publish_result(updated, skipped, failed, started, by_type=None):
+def _publish_result(updated, skipped, failed, started, by_type=None, error_reason=None):
+    """Publish the summary of a finished run.
+
+    ``error_reason`` answers the question the counters cannot: a run that could
+    not start (unconfigured, unreachable library, failed tag fetch) has no item
+    to count as failed, so it reports ``failed=0`` and names its reason here.
+    A run that did its work passes nothing, and the field goes back to null.
+    """
     now = datetime.now(timezone.utc)
     snapshot = {
         "updated": updated,
@@ -166,6 +183,7 @@ def _publish_result(updated, skipped, failed, started, by_type=None):
         "updated_series": (by_type or {}).get("Series", {}).get("updated", 0),
         "skipped_series": (by_type or {}).get("Series", {}).get("skipped", 0),
         "errors_series": (by_type or {}).get("Series", {}).get("errors", 0),
+        "error_reason": error_reason,
         "last_run": now.isoformat(),
         # A next run exists only in continuous mode, which is a deployment
         # decision (`RUN_INTERVAL_MINUTES` in the environment). Its distance is
@@ -183,6 +201,23 @@ def _publish_result(updated, skipped, failed, started, by_type=None):
     with result_lock:
         last_result.clear()
         last_result.update(snapshot)
+    # After the swap: a run that uploaded a poster has just made every cached
+    # Jellyfin cover of that item stale.
+    _invalidate_jellyfin_covers()
+
+
+def _invalidate_jellyfin_covers() -> None:
+    """Drop the console's cached Jellyfin covers after a published result.
+
+    A cover is cached under ``(item_id, settings revision)``, and a run changes
+    no setting: without this, a poster the run just uploaded would be served
+    from the cache until its ten-minute TTL expired. Imported here rather than
+    at module level so a deployment without a console never loads the GUI
+    module. Clearing entries that are already absent costs nothing.
+    """
+    from . import gui
+
+    gui.PREVIEW_CACHE.clear_kind("jellyfin")
 
 
 def _upload(item_id, data, cfg):
@@ -270,6 +305,11 @@ def update_item(
 
     if status == "unchanged":
         if db_tag == current_tag:
+            # Nothing to upload, but the item is fine: the source said unchanged
+            # and Jellyfin still shows our poster. An error recorded by an
+            # earlier run must not outlive that - a row that failed yesterday
+            # and is unchanged today would otherwise stay red forever.
+            db.clear_error(conn, item_id)
             return "skipped"
         # Jellyfin replaced the poster -> restore the current btttr version
         status2, data2, _ = _fetch_source(imdb_id, None, cfg)
@@ -474,7 +514,7 @@ def run_once(force, reason="scheduled"):
         # that are merely unreachable behind an unconfigured install.
         conn.close()
         print(f"Skipping run ({reason}): {UNCONFIGURED}.")
-        _publish_result(0, 0, 1, started)
+        _publish_result(0, 0, 0, started, error_reason=UNCONFIGURED)
         _publish_progress(
             running=False,
             phase=None,
@@ -492,7 +532,7 @@ def run_once(force, reason="scheduled"):
     if items is None:
         print("Jellyfin library unreachable — skipping run (no pruning).")
         conn.close()
-        _publish_result(0, 0, 1, started)
+        _publish_result(0, 0, 0, started, error_reason=LIBRARY_UNREACHABLE)
         _publish_progress(
             running=False,
             phase=None,
@@ -508,7 +548,7 @@ def run_once(force, reason="scheduled"):
     if fresh_tags is None:
         print("Jellyfin tag fetch failed — skipping run (no pruning).")
         conn.close()
-        _publish_result(0, 0, 1, started)
+        _publish_result(0, 0, 0, started, error_reason=TAG_FETCH_FAILED)
         _publish_progress(
             running=False,
             phase=None,

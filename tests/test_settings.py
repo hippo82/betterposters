@@ -491,6 +491,43 @@ def test_an_empty_url_and_a_blank_key_are_allowed():
     assert settings.validate({"jellyfin_url": "", "jellyfin_api_key": ""}) == {}
 
 
+_CONTROL_CHARACTER_KEYS = [
+    "key\nwith-a-newline",
+    "key\rwith-a-carriage-return",
+    "key\twith-a-tab",
+    "key\x00with-a-nul",
+    "key\x7fwith-a-delete",
+]
+
+
+@pytest.mark.parametrize("value", _CONTROL_CHARACTER_KEYS, ids=lambda v: repr(v))
+def test_a_key_with_a_control_character_is_rejected(value):
+    """``requests`` puts the header value into ``InvalidHeader``'s message.
+
+    A key holding a control character would therefore be echoed by the console's
+    connection probe and end up in the log: it is refused at the boundary.
+    """
+    assert settings.validate({"jellyfin_api_key": value}) == {
+        "jellyfin_api_key": "must not contain control characters"
+    }
+
+
+@pytest.mark.parametrize("value", _CONTROL_CHARACTER_KEYS, ids=lambda v: repr(v))
+def test_a_hostile_key_cannot_be_saved_over_the_stored_one(db_path, seeded, value):
+    settings.save({"jellyfin_api_key": "stored-key"})
+    before = _row(db_path)
+
+    with pytest.raises(settings.SettingsError) as excinfo:
+        settings.save({"jellyfin_api_key": value, "check_workers": 3})
+
+    assert excinfo.value.errors == {
+        "jellyfin_api_key": "must not contain control characters"
+    }
+    # nothing was written, not even the other field in the same patch
+    assert _row(db_path) == before
+    assert settings.current().jellyfin_api_key == "stored-key"
+
+
 @pytest.mark.parametrize(
     "url",
     [

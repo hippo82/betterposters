@@ -1553,6 +1553,41 @@ def test_the_probe_follows_a_same_host_redirect(
     ]
 
 
+def test_the_probe_refuses_a_stored_key_with_a_control_character(
+    client, gui_server, db_path, monkeypatch
+):
+    """The key never reaches a header, so ``InvalidHeader`` can never echo it.
+
+    ``save()`` refuses such a key, but seeding from ``API_KEY`` does not go
+    through ``save()``: a hostile ``.env`` can still put one in the row.
+    """
+    store_settings(db_path, jellyfin_url="http://jellyfin.example")
+    hostile = "key\nwith-a-newline"
+    conn = db.init_db()
+    try:
+        conn.execute(
+            "UPDATE settings SET jellyfin_api_key = ? WHERE id = 1", (hostile,)
+        )
+        conn.commit()
+        settings.load(conn)  # publish the row as the live snapshot
+    finally:
+        conn.close()
+    recorder = ProbeRecorder()  # any request would fail the test
+    monkeypatch.setattr(gui, "PROBE_SESSION", recorder)
+
+    response = client.post(
+        f"{gui_server.url}/api/settings/test-jellyfin", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": False,
+        "error": "Jellyfin API key must not contain control characters",
+    }
+    assert recorder.calls == []
+    assert "with-a-newline" not in response.text
+
+
 def test_the_probe_without_configuration_reports_it(
     client, gui_server, db_path, monkeypatch
 ):
@@ -2477,6 +2512,27 @@ def test_jellyfin_cover_cache_is_invalidated_by_a_settings_change(
 
     assert client.get(url, timeout=5).content == b"two"
     assert len(session.calls) == 2
+
+
+def test_a_run_drops_the_cached_jellyfin_covers(run_env, monkeypatch):
+    """A cover is keyed by ``(item_id, revision)``, and a run bumps no revision.
+
+    Without this, a poster the run just uploaded would be served from the cache
+    until its ten-minute TTL expired - the console's cover would stay stale for
+    up to ten minutes after every run.
+    """
+    gui.PREVIEW_CACHE.put(("jellyfin", "m1", 0), "image/webp", b"stale-cover")
+    gui.PREVIEW_CACHE.put(("poster", "tt1", "hash"), "image/webp", b"poster")
+    run_env(items=[], fresh_tags={})
+
+    assert main.run_once(False) == 0
+
+    assert gui.PREVIEW_CACHE.get(("jellyfin", "m1", 0)) is None
+    # btttr previews are keyed by the options alone: a run does not stale them
+    assert gui.PREVIEW_CACHE.get(("poster", "tt1", "hash")) == (
+        "image/webp",
+        b"poster",
+    )
 
 
 def test_an_unknown_preview_kind_is_404(client, gui_server):

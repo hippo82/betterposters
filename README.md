@@ -97,7 +97,8 @@ a run already in flight (a run keeps the settings it started with).
 - the API tokens: create (the plaintext is shown once), list, revoke.
 
 **Still `env`, still needs a restart** — a container cannot rebind its own port
-or move its own volume from a web form:
+or move its own volume from a web form. Restarting runs one cycle immediately and
+then waits for `RUN_INTERVAL_MINUTES` again, so a restart is not a wasted cycle:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -256,7 +257,10 @@ Open <http://127.0.0.1:8081>. **The GUI has no authentication**, so the compose
 files publish it on host loopback only — `127.0.0.1:8081:8081`, not
 `8081:8081`. Do not change that mapping to a public interface or route it
 through a reverse proxy; put the API behind one instead if you need remote
-access. `GUI_BIND` defaults to `127.0.0.1` outside Docker; the container sets it
+access. Whoever can reach the console holds the Jellyfin key: it can issue API
+tokens, use the stored key to talk to your Jellyfin, and hand out the whole
+database as a download, so treat access to it as access to those credentials.
+`GUI_BIND` defaults to `127.0.0.1` outside Docker; the container sets it
 to `0.0.0.0` so the port mapping can reach it, and `GUI_ALLOWED_HOSTS` (default
 `localhost,127.0.0.1,[::1]`) rejects requests whose `Host` is not in that list.
 

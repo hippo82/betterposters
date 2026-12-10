@@ -9,7 +9,9 @@ never an uncommitted one, and never a torn file.
 Publishing is atomic. The copy goes into ``<name>.part`` and only ``os.replace``
 turns it into ``<name>.db``, so a process killed mid-copy leaves a ``.part``
 that no reader sees - not in the list, not in a download, not in the retention
-count - instead of a valid-looking file with half a database in it.
+count - instead of a valid-looking file with half a database in it. Such a
+leftover is not lost for good either: :func:`create` sweeps ``.part`` files older
+than an hour before it reserves its own.
 
 Files live in ``config.BACKUP_DIR``, or in ``backups/`` next to the database
 when the variable is empty. The name carries the UTC second the snapshot was
@@ -49,6 +51,9 @@ _NAME_FORMAT = "%Y%m%d-%H%M%S"
 _PART_SUFFIX = ".part"
 # One second-resolution name, so a second create in the same second collides.
 _MAX_NAME_ATTEMPTS = 3
+# A ``.part`` older than this was left by a killed process, not by a copy in
+# flight: a copy of a library database takes seconds, not an hour.
+_PART_MAX_AGE = 3600.0
 # A batch small enough to let a concurrent writer commit between pages; the
 # sleep only applies when the backup has to restart for that writer.
 _BACKUP_PAGES = 256
@@ -97,6 +102,8 @@ def create(db_path: str | None = None) -> str:
     create in the same second waits for the next one instead of overwriting a
     snapshot an operator may already have downloaded; one that still finds the
     name taken is a :class:`CollisionError` (the route answers 409).
+    A ``.part`` left by a killed process is swept before the new one is
+    reserved, but only once it is an hour old (see :func:`_remove_stale_parts`).
     """
     source = Path(db_path or config.DB_PATH)
     if not source.is_file():
@@ -106,6 +113,9 @@ def create(db_path: str | None = None) -> str:
     except OSError as exc:
         raise _translate(exc) from exc
 
+    # Leftovers first, then the reservation: only copies older than any real one
+    # are removed, so a create running in another request keeps its ``.part``.
+    _remove_stale_parts(directory)
     name, target, part = _reserve(directory)
 
     published = False
@@ -236,6 +246,41 @@ def _is_snapshot(name: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _remove_stale_parts(directory: Path) -> None:
+    """Delete ``.part`` copies that a killed process left behind.
+
+    A ``.part`` is invisible to the listing and to the retention count, so one
+    left by a hard kill would otherwise sit in the directory forever. Age is the
+    only safe test - a copy in flight is seconds old, and another request's
+    reservation must not be stolen from under it - so anything older than
+    :data:`_PART_MAX_AGE` is removed, one log line per file. A directory this
+    cannot read is a warning, not a failure: the caller's snapshot is the job.
+    """
+    try:
+        entries = list(directory.iterdir())
+    except OSError as exc:
+        logger.warning("could not look for stale backup copies: %s", exc)
+        return
+    now = datetime.now(timezone.utc).timestamp()
+    for entry in entries:
+        if not entry.name.endswith(_PART_SUFFIX):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            if now - entry.stat().st_mtime < _PART_MAX_AGE:
+                continue
+        except OSError as exc:
+            logger.warning("could not inspect %s: %s", entry.name, exc)
+            continue
+        try:
+            entry.unlink()
+        except OSError as exc:
+            logger.warning("could not remove the stale copy %s: %s", entry.name, exc)
+            continue
+        logger.info("removed the stale backup copy %s", entry.name)
 
 
 def _names(directory: Path) -> list[str]:

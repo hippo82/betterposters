@@ -312,7 +312,10 @@ def test_jellyfin_unreachable_returns_1_without_pruning(run_env, db_path):
     assert main.run_once(False) == 1
 
     assert fetch_all(db_path, "SELECT item_id FROM posters") == [("m9",)]
-    assert main.last_result["errors"] == 1
+    # No item failed: the run never reached one. The reason is the result's, so
+    # it outlives the run, which the console only renders while one is running.
+    assert main.last_result["errors"] == 0
+    assert main.last_result["error_reason"] == "Jellyfin library unreachable"
 
 
 def test_tag_fetch_failure_returns_1_without_pruning(run_env, db_path):
@@ -322,7 +325,8 @@ def test_tag_fetch_failure_returns_1_without_pruning(run_env, db_path):
     assert main.run_once(False) == 1
 
     assert fetch_all(db_path, "SELECT item_id FROM posters") == [("m9",)]
-    assert main.last_result["errors"] == 1
+    assert main.last_result["errors"] == 0
+    assert main.last_result["error_reason"] == "Jellyfin tag fetch failed"
 
 
 def test_prunes_rows_missing_from_library(run_env, db_path):
@@ -374,10 +378,25 @@ def test_last_result_reports_totals_and_next_run(run_env, db_path):
     assert main.last_result["updated"] == 1
     assert main.last_result["skipped"] == 1
     assert main.last_result["errors"] == 0
+    assert main.last_result["error_reason"] is None
     assert main.last_result["next_run_at"] is None
     assert isinstance(main.last_result["duration_seconds"], int)
     parsed = datetime.fromisoformat(main.last_result["last_run"])
     assert parsed.tzinfo is not None
+
+
+def test_a_successful_run_clears_the_previous_failure_reason(run_env):
+    """The status page must stop saying "unreachable" once a run gets through."""
+    run_env(items=None)
+    assert main.run_once(False) == 1
+    assert main.last_result["error_reason"] == "Jellyfin library unreachable"
+
+    run_env(items=[], fresh_tags={})
+
+    assert main.run_once(False) == 0
+
+    assert main.last_result["error_reason"] is None
+    assert main.last_result["errors"] == 0
 
 
 def test_next_run_at_is_set_in_continuous_mode(run_env):
@@ -633,6 +652,36 @@ def test_success_clears_a_previous_error(
         assert stored_hash == [(expected_hash,)]
 
 
+def test_an_unchanged_item_loses_yesterdays_error(run_env, db_path):
+    """A skip is a success the row must record, or the red state never clears.
+
+    The item errored, the next run finds the source unchanged and Jellyfin
+    showing our poster, so it uploads nothing - and without an explicit clear the
+    row would keep ``last_error`` (and the console's red row) forever.
+    """
+    seed(db_path, "m1", "tt1", "t1", "e1")
+    conn = db.init_db()
+    db.mark_error(conn, "m1", "btttr.cc source returned an error")
+    conn.close()
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [
+        ("btttr.cc source returned an error",)
+    ]
+
+    env = run_env(
+        items=[item("m1", imdb="tt1")],
+        fresh_tags={"m1": "t1"},
+        posters=fixed("unchanged"),
+    )
+
+    assert main.run_once(False) == 0
+
+    assert env.calls["upload"] == []
+    assert main.last_result["skipped"] == 1
+    assert fetch_all(db_path, "SELECT last_error, error_at FROM posters") == [
+        (None, None)
+    ]
+
+
 # --- poster options: the stored hash decides whether to refresh ------------
 
 
@@ -796,7 +845,8 @@ def test_run_once_without_jellyfin_configuration_reports_and_writes_nothing(
 
     assert main.run_once(False) == 1
 
-    assert main.last_result["errors"] == 1
+    assert main.last_result["errors"] == 0
+    assert main.last_result["error_reason"] == "Jellyfin is not configured"
     assert main.last_result["updated"] == 0
     assert main.last_result["skipped"] == 0
     assert main.progress["reason"] == "Jellyfin is not configured"

@@ -558,6 +558,21 @@ def mark_error(conn, item_id, reason):
     conn.commit()
 
 
+def clear_error(conn, item_id):
+    """Clear a recorded failure for an item that is demonstrably fine again.
+
+    The skip path is a success the row would otherwise never record: it writes
+    no poster, so ``save_poster``'s clearing branch does not run and yesterday's
+    error would stay red forever. Like :func:`mark_error`, this never inserts -
+    an item with no row has nothing to clear.
+    """
+    conn.execute(
+        "UPDATE posters SET last_error = NULL, error_at = NULL WHERE item_id = ?",
+        (item_id,),
+    )
+    conn.commit()
+
+
 def _as_dicts(cursor):
     columns = [description[0] for description in cursor.description]
     return [dict(zip(columns, row)) for row in cursor.fetchall()]
