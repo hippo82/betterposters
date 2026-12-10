@@ -1,3 +1,4 @@
+import dataclasses
 import threading
 import types
 
@@ -82,12 +83,9 @@ def api_state(monkeypatch):
         types.SimpleNamespace(log_api_request=record_api_request),
     )
     monkeypatch.setattr(config, "API_TOKEN", "secret")
-    monkeypatch.setattr(config, "API_RATE_LIMIT", 100)
-    monkeypatch.setattr(config, "API_GLOBAL_REFRESH_LIMIT", 100)
-    monkeypatch.setattr(config, "API_STATUS_RATE_LIMIT", 100)
-    monkeypatch.setattr(config, "AUTH_FAIL_LIMIT", 5)
-    # pinned so the lockout Retry-After value does not depend on a local .env
-    monkeypatch.setattr(config, "AUTH_LOCKOUT_MINUTES", 10)
+    # The API's limits and lockout policy are read from the settings snapshot,
+    # whose defaults are constants (not the environment). A test that needs
+    # another value replaces fields with the ``live_settings`` fixture below.
 
 
 @pytest.fixture
@@ -147,6 +145,24 @@ def reset_settings_snapshot(monkeypatch):
     would see the previous test's row.
     """
     monkeypatch.setattr(settings, "_current", None)
+
+
+@pytest.fixture
+def live_settings(monkeypatch):
+    """Replace fields of the live settings snapshot for one test.
+
+    The API reads its rate limits and lockout policy from ``settings.current()``;
+    ``config`` only seeds the row. A test that needs a value other than the
+    default configures the snapshot here, and ``monkeypatch`` puts it back at
+    teardown.
+    """
+
+    def replace_fields(**overrides):
+        monkeypatch.setattr(
+            settings, "_current", dataclasses.replace(settings.current(), **overrides)
+        )
+
+    return replace_fields
 
 
 @pytest.fixture(autouse=True)

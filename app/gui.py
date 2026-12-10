@@ -154,6 +154,17 @@ def _token_id(path: str) -> str | None:
     return unquote(raw)
 
 
+def _allowed_methods(path: str) -> str:
+    """The ``Allow`` header for a path that was asked with the wrong method."""
+    if path == "/api/settings":
+        return "GET, PATCH"
+    if path == "/api/tokens":
+        return "GET, POST"
+    if _token_id(path) is not None:
+        return "DELETE"
+    return "GET, POST"
+
+
 def _token_name_error(name: Any) -> str | None:
     if not isinstance(name, str):
         return "must be text"
@@ -238,7 +249,25 @@ def _jellyfin_probe(url: str, api_key: str) -> dict[str, Any]:
     }
 
 
-def _public_api_url(host: str) -> str:
+def _request_scheme(forwarded_proto: str | None) -> str:
+    """The scheme the info page should print.
+
+    ``PUBLIC_API_URL`` names the deployment's real address, so its scheme wins.
+    Behind a TLS-terminating proxy the next best answer is ``X-Forwarded-Proto``,
+    and only the two values that header is specified to carry are trusted; a
+    missing or unexpected value keeps the plain-HTTP default.
+    """
+    if config.PUBLIC_API_URL:
+        scheme = urlsplit(config.PUBLIC_API_URL).scheme.lower()
+        if scheme in ("http", "https"):
+            return scheme
+    forwarded = (forwarded_proto or "").strip().lower()
+    if forwarded in ("http", "https"):
+        return forwarded
+    return "http"
+
+
+def _public_api_url(host: str, scheme: str) -> str:
     """``PUBLIC_API_URL`` when set, else this Host with ``API_PORT``.
 
     The GUI and the API normally listen on different ports, so the request's own
@@ -251,7 +280,8 @@ def _public_api_url(host: str) -> str:
     base = host if api_port is None else _strip_port(host)
     if not base:
         return ""
-    return f"http://{base}" if api_port is None else f"http://{base}:{api_port}"
+    authority = base if api_port is None else f"{base}:{api_port}"
+    return f"{scheme}://{authority}"
 
 
 def _curl_example(base: str, endpoint: str, *, post: bool = False) -> str:
@@ -485,7 +515,10 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         self._send(
             405,
             {"error": "method not allowed"},
-            extra_headers={"Allow": "GET", "Connection": "close"},
+            extra_headers={
+                "Allow": _allowed_methods(urlsplit(self.path).path),
+                "Connection": "close",
+            },
         )
 
     def _is_loopback(self) -> bool:
@@ -713,12 +746,13 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_info(self) -> None:
         host = self.headers.get("Host") or ""
-        api_url = _public_api_url(host)
+        scheme = _request_scheme(self.headers.get("X-Forwarded-Proto"))
+        api_url = _public_api_url(host, scheme)
         self._send(
             200,
             {
                 "public_api_url": api_url,
-                "gui_url": f"http://{host}" if host else "",
+                "gui_url": f"{scheme}://{host}" if host else "",
                 "gui_version": _gui_version(self.deps.dist_dir),
                 "uptime_seconds": max(0, int(time.monotonic() - self.deps.start_time)),
                 "curl_examples": {

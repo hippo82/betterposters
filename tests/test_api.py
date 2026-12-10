@@ -190,9 +190,9 @@ def test_status_accepts_three_token_channels(client, server, kwargs):
     assert "updated" in response.json()
 
 
-def test_status_rejects_wrong_token_then_locks_out(client, server, monkeypatch):
+def test_status_rejects_wrong_token_then_locks_out(client, server, live_settings):
     base_url, _ = server
-    monkeypatch.setattr(config, "AUTH_FAIL_LIMIT", 3)
+    live_settings(auth_fail_limit=3)
 
     responses = [
         client.get(f"{base_url}/status", headers={"X-API-Token": "wrong"}, timeout=5)
@@ -203,9 +203,9 @@ def test_status_rejects_wrong_token_then_locks_out(client, server, monkeypatch):
     assert responses[2].headers["Retry-After"] == "600"
 
 
-def test_correct_token_clears_failed_attempts(client, server, monkeypatch):
+def test_correct_token_clears_failed_attempts(client, server, live_settings):
     base_url, _ = server
-    monkeypatch.setattr(config, "AUTH_FAIL_LIMIT", 3)
+    live_settings(auth_fail_limit=3)
     wrong = {"X-API-Token": "wrong"}
     right = {"X-API-Token": TOKEN}
 
@@ -434,9 +434,9 @@ def test_one_run_for_two_concurrent_refreshes(server):
         deps.gate.set()
 
 
-def test_refresh_per_client_rate_limit(client, server, monkeypatch):
+def test_refresh_per_client_rate_limit(client, server, live_settings):
     base_url, _ = server
-    monkeypatch.setattr(config, "API_RATE_LIMIT", 1)
+    live_settings(api_rate_limit=1)
 
     first = client.post(f"{base_url}/refresh", headers=AUTH, timeout=5)
     second = client.post(f"{base_url}/refresh", headers=AUTH, timeout=5)
@@ -446,10 +446,9 @@ def test_refresh_per_client_rate_limit(client, server, monkeypatch):
     assert second.json() == {"error": "rate limit exceeded"}
 
 
-def test_refresh_global_rate_limit(client, server, monkeypatch):
+def test_refresh_global_rate_limit(client, server, live_settings):
     base_url, _ = server
-    monkeypatch.setattr(config, "API_GLOBAL_REFRESH_LIMIT", 1)
-    monkeypatch.setattr(config, "API_RATE_LIMIT", 10)
+    live_settings(api_global_refresh_limit=1, api_rate_limit=10)
 
     first = client.post(
         f"{base_url}/refresh",
@@ -467,9 +466,9 @@ def test_refresh_global_rate_limit(client, server, monkeypatch):
     assert second.json() == {"error": "global rate limit exceeded"}
 
 
-def test_status_rate_limit(client, server, monkeypatch):
+def test_status_rate_limit(client, server, live_settings):
     base_url, _ = server
-    monkeypatch.setattr(config, "API_STATUS_RATE_LIMIT", 1)
+    live_settings(api_status_rate_limit=1)
 
     first = client.get(f"{base_url}/status", headers=AUTH, timeout=5)
     second = client.get(f"{base_url}/status", headers=AUTH, timeout=5)

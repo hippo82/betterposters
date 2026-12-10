@@ -572,7 +572,7 @@ def test_unsupported_method_returns_405_and_closes(client, gui_server):
     )
 
     assert response.status_code == 405
-    assert response.headers["Allow"] == "GET"
+    assert response.headers["Allow"] == "GET, POST"
     # the request body was not read, so the connection must not be reused
     assert response.headers["Connection"].lower() == "close"
 
@@ -1700,7 +1700,8 @@ def test_info_uses_public_api_url_and_masks_the_token(
 
     assert response.status_code == 200
     assert body["public_api_url"] == "https://posters.example/api"
-    assert body["gui_url"] == gui_server.url
+    # the deployment's own address decides the scheme, for both URLs
+    assert body["gui_url"] == gui_server.url.replace("http://", "https://", 1)
     assert body["gui_version"] == "dev"
     assert isinstance(body["uptime_seconds"], int)
     examples = body["curl_examples"]
@@ -1728,3 +1729,152 @@ def test_info_falls_back_to_the_request_host_and_api_port(
     assert body["curl_examples"]["status"] == (
         'curl -s -H "X-API-Token: <token>" http://127.0.0.1:9123/status'
     )
+
+
+@pytest.mark.parametrize(
+    "path,allow",
+    [
+        pytest.param("/api/settings", "GET, PATCH", id="settings"),
+        pytest.param("/api/tokens", "GET, POST", id="tokens"),
+        pytest.param("/api/tokens/abc", "DELETE", id="one-token"),
+        pytest.param("/api/status", "GET, POST", id="other-api-path"),
+        pytest.param("/api/settings/test-jellyfin", "GET, POST", id="probe"),
+    ],
+)
+def test_405_advertises_the_methods_of_the_path(client, gui_server, path, allow):
+    response = client.put(f"{gui_server.url}{path}", timeout=5)
+
+    assert response.status_code == 405
+    assert response.headers["Allow"] == allow
+    assert response.json() == {"error": "method not allowed"}
+
+
+@pytest.mark.parametrize(
+    "public,forwarded,expected",
+    [
+        pytest.param("https://posters.example/api", None, "https", id="public-https"),
+        pytest.param("http://posters.example/api", None, "http", id="public-http"),
+        pytest.param(
+            "https://posters.example/api", "http", "https", id="public-beats-forwarded"
+        ),
+        pytest.param("", "https", "https", id="forwarded-https"),
+        pytest.param("", "http", "http", id="forwarded-http"),
+        pytest.param("", "HTTPS", "https", id="forwarded-normalised"),
+        pytest.param("", "ftp", "http", id="forwarded-untrusted"),
+        pytest.param("", None, "http", id="default"),
+    ],
+)
+def test_info_scheme_follows_public_url_then_forwarded_proto(
+    client, gui_server, monkeypatch, public, forwarded, expected
+):
+    monkeypatch.setattr(config, "PUBLIC_API_URL", public)
+    monkeypatch.setattr(config, "API_PORT", "9123")
+    headers = {} if forwarded is None else {"X-Forwarded-Proto": forwarded}
+
+    body = client.get(f"{gui_server.url}/api/info", headers=headers, timeout=5).json()
+
+    host = gui_server.url.split("://", 1)[1]
+    assert body["gui_url"] == f"{expected}://{host}"
+    if public:
+        assert body["public_api_url"] == public
+    else:
+        assert body["public_api_url"] == f"{expected}://127.0.0.1:9123"
+
+
+def test_patch_with_a_valid_and_an_unknown_field_applies_neither(
+    client, gui_server, db_path
+):
+    store_settings(db_path, check_workers=10)
+    before = settings_row(db_path)
+
+    response = client.patch(
+        f"{gui_server.url}/api/settings",
+        json={"check_workers": 3, "poster_style": "art-deco"},
+        headers=HDR,
+        timeout=5,
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {"errors": {"poster_style": "unknown setting"}}
+    assert settings_row(db_path) == before
+    view = client.get(f"{gui_server.url}/api/settings", timeout=5).json()
+    assert view["check_workers"] == 10
+
+
+def _api_token(client, gui_server, name="limits"):
+    return client.post(
+        f"{gui_server.url}/api/tokens",
+        json={"name": name},
+        headers=HDR,
+        timeout=5,
+    ).json()["token"]
+
+
+def test_a_saved_status_limit_applies_to_the_running_api(
+    client, gui_server, token_store
+):
+    token = _api_token(client, gui_server)
+    saved = client.patch(
+        f"{gui_server.url}/api/settings",
+        json={"api_status_rate_limit": 1},
+        headers=HDR,
+        timeout=5,
+    )
+    assert saved.status_code == 200
+    assert saved.json()["api_status_rate_limit"] == 1
+
+    auth = {"X-API-Token": token}
+    with serving_api() as api_url:
+        first = client.get(f"{api_url}/status", headers=auth, timeout=5)
+        second = client.get(f"{api_url}/status", headers=auth, timeout=5)
+
+    assert first.status_code == 200
+    assert second.status_code == 429
+    assert second.json() == {"error": "rate limit exceeded"}
+
+
+def test_a_saved_lockout_policy_applies_to_the_running_api(
+    client, gui_server, token_store
+):
+    saved = client.patch(
+        f"{gui_server.url}/api/settings",
+        json={"auth_fail_limit": 2, "auth_lockout_minutes": 7},
+        headers=HDR,
+        timeout=5,
+    )
+    assert saved.status_code == 200
+    assert saved.json()["auth_fail_limit"] == 2
+    assert saved.json()["auth_lockout_minutes"] == 7
+
+    wrong = {"X-API-Token": "wrong"}
+    with serving_api() as api_url:
+        responses = [
+            client.get(f"{api_url}/status", headers=wrong, timeout=5)
+            for _ in range(3)
+        ]
+
+    # the stored limit decides when the lockout starts...
+    assert [r.status_code for r in responses] == [401, 403, 403]
+    # ...and the stored window decides how long it lasts
+    assert responses[2].headers["Retry-After"] == str(7 * 60)
+
+
+def test_a_saved_refresh_limit_applies_to_the_running_api(
+    client, gui_server, token_store
+):
+    token = _api_token(client, gui_server)
+    saved = client.patch(
+        f"{gui_server.url}/api/settings",
+        json={"api_rate_limit": 1},
+        headers=HDR,
+        timeout=5,
+    )
+    assert saved.status_code == 200
+
+    auth = {"X-API-Token": token}
+    with serving_api() as api_url:
+        first = client.post(f"{api_url}/refresh", headers=auth, timeout=5)
+        second = client.post(f"{api_url}/refresh", headers=auth, timeout=5)
+
+    assert first.status_code == 202
+    assert second.status_code == 429
