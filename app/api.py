@@ -10,30 +10,38 @@ Endpoints:
 
 Configuration (in config.py):
   API_PORT              HTTP port; empty string disables the API
-  API_TOKEN             token required by POST /refresh (X-API-Token / Bearer / ?token=)
+  API_TOKEN             legacy token, used only when the store has no tokens
   API_RATE_LIMIT        max /refresh per minute per client
   API_GLOBAL_REFRESH_LIMIT  max /refresh per minute globally
   API_STATUS_RATE_LIMIT     max /status per minute per client
   AUTH_FAIL_LIMIT           failed token attempts before lockout
   AUTH_LOCKOUT_MINUTES      lockout window for failed attempts
 
-The token can be supplied via the X-API-Token header, Authorization: Bearer,
-or the ?token= query parameter. Note: a token in the URL ends up in access
-logs, so prefer the header for public deployments.
+Authentication is a token from the store (app/tokens.py), injected as
+``ApiDeps.verify_token`` by main.py. Without that injection - or while the store
+holds no token at all - the legacy ``config.API_TOKEN`` applies, which is what
+keeps a deployment that predates the store working unchanged. A token can be
+supplied via the X-API-Token header, Authorization: Bearer, or the ?token= query
+parameter. Note: a token in the URL ends up in access logs, so prefer the header
+for public deployments.
 """
 
 import hmac
 import http.server
 import json
+import logging
 import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from datetime import datetime
 from urllib.parse import parse_qs
 
 from . import config, db
 from .net import is_loopback
+
+logger = logging.getLogger(__name__)
 
 # The access log writes to the stderr captured at import, not to the current
 # ``sys.stderr``: when the GUI is enabled, ``logbuf.install()`` replaces
@@ -47,7 +55,13 @@ class ApiDeps:
     """Dependencies injected by main.py (avoids circular imports)."""
 
     def __init__(
-        self, run_once, sync_lock, last_result, start_time, result_snapshot=None
+        self,
+        run_once,
+        sync_lock,
+        last_result,
+        start_time,
+        result_snapshot=None,
+        verify_token: Callable[[str], bool] | None = None,
     ):
         self.run_once = run_once
         self.sync_lock = sync_lock
@@ -59,6 +73,10 @@ class ApiDeps:
         # The route-facing reader: one consistent copy per request.
         self.result_snapshot = result_snapshot or (lambda: dict(self.last_result))
         self.start_time = start_time
+        # The authority on tokens is the store, which owns hashing, revocation
+        # and the env fallback. None means "no store wired": the legacy
+        # comparison in ``_token_ok`` then applies on its own.
+        self.verify_token = verify_token
 
 
 _rate_lock = threading.Lock()
@@ -202,7 +220,16 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
             token = auth[7:].strip()
         if not token and "?" in self.path:
             token = (parse_qs(self.path.split("?", 1)[1]).get("token") or [""])[0]
-        if not config.API_TOKEN or not token:
+        if not token:
+            return False
+        verifier = self.deps.verify_token
+        if verifier is not None:
+            try:
+                return bool(verifier(token))
+            except Exception:  # noqa: BLE001 - an auth dependency fails closed
+                logger.exception("API token verifier raised; denying the request")
+                return False
+        if not config.API_TOKEN:
             return False
         # constant-time comparison to avoid timing attacks
         return hmac.compare_digest(token, config.API_TOKEN)
@@ -210,7 +237,9 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
     def _auth_gate(self):
         """Authenticate + failed-attempt lockout. Returns True when authorized."""
         key = self._client_key()
-        if not config.API_TOKEN:
+        # With a verifier wired the store is a source of tokens even when it is
+        # empty, so a missing source is only the pre-store case.
+        if self.deps.verify_token is None and not config.API_TOKEN:
             self._send(503, {"error": "API token not configured"})
             return False
         if self._token_ok():

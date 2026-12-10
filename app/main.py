@@ -721,6 +721,7 @@ def main():
         print(f"Continuous mode: update every {cfg.run_interval_minutes} min.")
         if config.API_PORT:
             # load the API module lazily, only when an API port is configured
+            from . import tokens
             from .api import ApiDeps, start_http_server
 
             try:
@@ -732,6 +733,8 @@ def main():
                         start_time=START_TIME,
                         # routes read the locked copy, never the live dict
                         result_snapshot=result_snapshot,
+                        # the store decides; an empty store falls back to API_TOKEN
+                        verify_token=tokens.verify,
                     ),
                     port=int(config.API_PORT),
                 )

@@ -3,7 +3,7 @@ import types
 
 import pytest
 
-from app import api, btttr, config, db, jellyfin, main, settings
+from app import api, btttr, config, db, jellyfin, main, settings, tokens
 
 from tests.support import RunEnv
 
@@ -94,6 +94,35 @@ def api_state(monkeypatch):
 def api_log_calls():
     """The kwargs recorded for each api request instead of a database write."""
     return API_LOG_CALLS
+
+
+@pytest.fixture(autouse=True)
+def reset_token_throttle():
+    """``tokens.verify`` gates the last_used_at write in process memory.
+
+    A test that pins the clock would otherwise leave a timestamp behind and
+    decide whether the next test's first request writes the column.
+    """
+    tokens._last_used_writes.clear()
+    yield
+    tokens._last_used_writes.clear()
+
+
+@pytest.fixture
+def token_store(db_path, monkeypatch):
+    """An empty token store on the test database, created as ``main()`` does.
+
+    ``API_TOKEN`` is emptied for the ``init_db()`` call: the migration imports a
+    non-empty token as a row, which would make every store start populated and
+    hide the difference between the store and the legacy fallback. Tests that
+    exercise the fallback set the value back on their own.
+    """
+    monkeypatch.setattr(config, "API_TOKEN", "")
+    conn = db.init_db()
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 @pytest.fixture

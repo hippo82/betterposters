@@ -7,6 +7,7 @@ collaborators (run_once, the result snapshot) are replaced, and db logging is
 recorded by the autouse ``api_state`` fixture instead of written to disk.
 """
 
+import contextlib
 import http.server
 import threading
 import time
@@ -14,7 +15,9 @@ import time
 import pytest
 import requests
 
-from app import api, config, logbuf
+from app import api, config, logbuf, tokens
+
+from tests.support import fetch_all
 
 TOKEN = "secret"  # api_state pins config.API_TOKEN to this value
 AUTH = {"X-API-Token": TOKEN}
@@ -23,7 +26,7 @@ AUTH = {"X-API-Token": TOKEN}
 class FakeDeps:
     """Stand-in for api.ApiDeps: records the run and can hold it open."""
 
-    def __init__(self):
+    def __init__(self, verify_token=None):
         self.last_result = {
             "updated": 3,
             "updated_movies": 1,
@@ -33,6 +36,8 @@ class FakeDeps:
         self.result_snapshot = lambda: dict(self.last_result)
         self.start_time = time.monotonic()
         self.sync_lock = threading.Lock()
+        # None is the pre-store deployment: the env token is the only authority.
+        self.verify_token = verify_token
         self.calls = []
         self.called = threading.Event()
         # When set to an Event, run_once blocks inside the run until the test
@@ -61,11 +66,9 @@ def client():
     session.close()
 
 
-@pytest.fixture
-def server(db_path):
-    """Run the real handler on 127.0.0.1:<ephemeral port> over a tmp database."""
-    assert config.DB_PATH == db_path
-    deps = FakeDeps()
+@contextlib.contextmanager
+def _serving(deps):
+    """The real handler on 127.0.0.1:<ephemeral port>, with its dependencies."""
     httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), api.ApiHandler)
     httpd.deps = deps
     # a short poll interval keeps the shutdown() in teardown below 10 ms
@@ -82,6 +85,22 @@ def server(db_path):
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)
+
+
+@pytest.fixture
+def server(db_path):
+    """Run the real handler on 127.0.0.1:<ephemeral port> over a tmp database."""
+    assert config.DB_PATH == db_path
+    with _serving(FakeDeps()) as pair:
+        yield pair
+
+
+@pytest.fixture
+def store_server(db_path, token_store):
+    """The API wired the way main.py wires it: the token store is the authority."""
+    assert config.DB_PATH == db_path
+    with _serving(FakeDeps(verify_token=tokens.verify)) as pair:
+        yield pair
 
 
 def test_health_from_loopback(client, server, api_log_calls, api_logged):
@@ -200,6 +219,163 @@ def test_correct_token_clears_failed_attempts(client, server, monkeypatch):
 
     # without the clear, the fifth attempt would already be locked out (403)
     assert [r.status_code for r in responses] == [401, 401, 200, 401, 401]
+
+
+def _issue(conn, name="gui"):
+    """Create a live store token; the plaintext is never printed by a test."""
+    return tokens.create(conn, name)
+
+
+def _last_used(token_id):
+    rows = fetch_all(
+        config.DB_PATH,
+        "SELECT last_used_at FROM api_tokens WHERE id = ?",
+        (token_id,),
+    )
+    assert len(rows) == 1, f"token {token_id!r} is missing from the store"
+    return rows[0][0]
+
+
+@pytest.mark.parametrize(
+    "channel",
+    [
+        pytest.param("x-api-token", id="x-api-token-header"),
+        pytest.param("bearer", id="bearer"),
+        pytest.param("query", id="query-parameter"),
+    ],
+)
+def test_status_accepts_a_store_token_via_all_three_channels(
+    client, store_server, token_store, channel
+):
+    base_url, _ = store_server
+    _, plaintext = _issue(token_store)
+    kwargs = {
+        "x-api-token": {"headers": {"X-API-Token": plaintext}},
+        "bearer": {"headers": {"Authorization": f"Bearer {plaintext}"}},
+        "query": {"params": {"token": plaintext}},
+    }[channel]
+
+    response = client.get(f"{base_url}/status", timeout=5, **kwargs)
+
+    assert response.status_code == 200
+    assert "updated" in response.json()
+
+
+def test_status_rejects_a_revoked_store_token(client, store_server, token_store):
+    base_url, _ = store_server
+    row, plaintext = _issue(token_store)
+    assert tokens.revoke(row["id"], token_store) is True
+
+    response = client.get(
+        f"{base_url}/status", headers={"X-API-Token": plaintext}, timeout=5
+    )
+
+    assert response.status_code == 401
+    assert response.json() == {"error": "unauthorized"}
+
+
+def test_status_keeps_the_legacy_env_token_when_the_store_is_empty(
+    client, store_server, token_store, monkeypatch
+):
+    """The fallback that keeps an existing deployment working after the upgrade."""
+    base_url, _ = store_server
+    monkeypatch.setattr(config, "API_TOKEN", TOKEN)
+    assert tokens.has_any(token_store) is False
+
+    response = client.get(f"{base_url}/status", headers=AUTH, timeout=5)
+
+    assert response.status_code == 200
+    assert "updated" in response.json()
+
+
+def test_status_rejects_the_legacy_env_token_once_the_store_has_a_token(
+    client, store_server, token_store, monkeypatch
+):
+    base_url, _ = store_server
+    monkeypatch.setattr(config, "API_TOKEN", TOKEN)
+    _, plaintext = _issue(token_store)
+
+    legacy = client.get(f"{base_url}/status", headers=AUTH, timeout=5)
+    store_token = client.get(
+        f"{base_url}/status", headers={"X-API-Token": plaintext}, timeout=5
+    )
+
+    assert legacy.status_code == 401
+    assert store_token.status_code == 200
+
+
+def test_status_rejects_a_token_that_only_shares_the_prefix(
+    client, store_server, token_store
+):
+    base_url, _ = store_server
+    row, plaintext = _issue(token_store)
+    forged = row["prefix"] + "X" * (len(plaintext) - len(row["prefix"]))
+    assert forged != plaintext
+
+    response = client.get(
+        f"{base_url}/status", headers={"X-API-Token": forged}, timeout=5
+    )
+
+    assert response.status_code == 401
+
+
+def test_status_answers_401_not_503_when_only_the_store_is_wired(
+    client, store_server, token_store, monkeypatch
+):
+    """An empty store is still a configured source; only the pre-store case is 503.
+
+    The legacy 503 means "no token was configured anywhere". With the store the
+    answer to that is to issue a token, so the API reports the authentication
+    failure itself rather than claiming the API is disabled.
+    """
+    base_url, _ = store_server
+    monkeypatch.setattr(config, "API_TOKEN", "")
+
+    response = client.get(f"{base_url}/status", timeout=5)
+
+    assert response.status_code == 401
+
+
+def test_refresh_accepts_a_store_token(client, store_server, token_store):
+    """The gate is shared: the store token also authorises the mutation route."""
+    base_url, deps = store_server
+    _, plaintext = _issue(token_store)
+
+    response = client.post(
+        f"{base_url}/refresh", headers={"X-API-Token": plaintext}, timeout=5
+    )
+
+    assert response.status_code == 202
+    assert deps.called.wait(2) is True
+
+
+def test_status_writes_last_used_at_once_for_repeated_requests(
+    client, store_server, token_store
+):
+    """An authenticated poll must not cost a database write every time.
+
+    The column is overwritten with a sentinel between the two requests, so the
+    second request *not* writing is observable regardless of clock resolution.
+    """
+    base_url, _ = store_server
+    row, plaintext = _issue(token_store)
+    auth = {"X-API-Token": plaintext}
+    sentinel = "2000-01-01T00:00:00+00:00"
+
+    first = client.get(f"{base_url}/status", headers=auth, timeout=5)
+    assert first.status_code == 200
+    assert _last_used(row["id"]) is not None
+
+    token_store.execute(
+        "UPDATE api_tokens SET last_used_at = ? WHERE id = ?",
+        (sentinel, row["id"]),
+    )
+    token_store.commit()
+
+    second = client.get(f"{base_url}/status", headers=auth, timeout=5)
+
+    assert second.status_code == 200
+    assert _last_used(row["id"]) == sentinel
 
 
 def test_refresh_starts_run_once(client, server):
@@ -392,6 +568,8 @@ def test_api_deps_defaults_to_a_snapshot_and_keeps_last_result():
     assert snapshot == live
     snapshot["updated"] = 2
     assert live["updated"] == 1
+    # No verifier injected: the env token stays the authority (old deployment).
+    assert deps.verify_token is None
 
 
 def test_metrics_content_type_and_labels(client, server):
