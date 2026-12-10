@@ -124,6 +124,25 @@ def test_upsert_items_inserts_metadata_and_preserves_state(db_path):
     ]
 
 
+def test_upsert_items_skips_an_item_without_an_id(db_path):
+    """One malformed library entry must not abort the whole run's metadata."""
+    conn = db.init_db()
+    db.upsert_items(
+        conn,
+        [
+            {"Id": "a", "ProviderIds": {}},
+            {"Name": "No id", "Type": "Movie", "ProviderIds": {}},
+            {"Id": "c", "Name": "C", "Type": "Series", "ProviderIds": {}},
+        ],
+    )
+    conn.close()
+    rows = fetch_all(
+        db_path, "SELECT item_id, name, type FROM posters ORDER BY item_id"
+    )
+
+    assert rows == [("a", "", ""), ("c", "C", "Series")]
+
+
 def test_mark_error_and_save_poster_clear_it(db_path):
     conn = db.init_db()
     db.upsert_items(

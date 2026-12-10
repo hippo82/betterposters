@@ -178,6 +178,24 @@ def wait_for_retry(timeout=3.0):
     pytest.fail("the background retry did not finish")
 
 
+def assert_lock_released(deps, timeout=1.0):
+    """Prove the worker handed ``sync_lock`` back, not merely that it stopped.
+
+    Neither ``RunRecorder.wait`` nor ``wait_for_retry`` orders the assertion
+    after the worker's ``finally``: the progress flag flips to not-running
+    inside ``retry_item``, before the GUI handler releases. A deleted
+    ``lock.release()`` would otherwise ship silently and turn every later
+    run/retry into "already running" / 409.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if deps.sync_lock.acquire(blocking=False):
+            deps.sync_lock.release()
+            return
+        time.sleep(0.005)
+    pytest.fail("the background worker did not release sync_lock")
+
+
 class PosterSession:
     """Minimal requests session for the real btttr.fetch_poster code path."""
 
@@ -198,6 +216,13 @@ def fail_worker_threads(monkeypatch):
         return real_thread(*args, **kwargs)
 
     monkeypatch.setattr(threading, "Thread", selective)
+
+
+def test_server_header_does_not_disclose_the_python_version(client, gui_server):
+    response = client.get(f"{gui_server.url}/api/status", timeout=5)
+
+    assert response.headers["Server"].startswith("BetterPostersGUI/1.0")
+    assert "Python" not in response.headers["Server"]
 
 
 def test_status_shape_and_settings_redaction(client, gui_server):
@@ -378,6 +403,23 @@ def test_health_is_ok_from_loopback(client, gui_server):
     body = response.json()
     assert body["status"] == "ok"
     assert isinstance(body["uptime_seconds"], int)
+
+
+def test_health_ignores_a_hostile_host_header(client, gui_server):
+    """``/health`` sits outside the Host allowlist on purpose.
+
+    The Docker healthcheck connects to 127.0.0.1 without controlling the Host
+    header, and the route returns no data, so a rebound name must not make the
+    container look unhealthy with a 421.
+    """
+    response = client.get(
+        f"{gui_server.url}/health",
+        headers={"Host": "attacker.example"},
+        timeout=5,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
 
 
 def test_health_rejected_for_non_loopback(client, gui_server, monkeypatch):
@@ -611,6 +653,7 @@ def test_run_starts_once(client, gui_server):
     assert response.json() == {"status": "refresh started"}
     assert gui_server.deps.calls.wait(2)
     assert gui_server.deps.calls.calls == [(True, "gui")]
+    assert_lock_released(gui_server.deps)
 
 
 def test_run_reports_already_running(client, gui_server):
@@ -692,6 +735,7 @@ def test_retry_forces_upload_when_tag_matches(client, gui_server, run_env, db_pa
     assert response.status_code == 202
     assert response.json() == {"status": "retry started"}
     wait_for_retry()
+    assert_lock_released(gui_server.deps)
     assert env.calls["fetch"] == [("tt1", None)]
     assert env.calls["upload"] == [("m1", b"jpg")]
     # the success must clear the error state, so the retry built the item from
@@ -898,6 +942,30 @@ def test_retry_crash_without_message_names_the_exception(
 
     assert response.status_code == 502
     assert response.json() == {"error": "KeyError"}
+
+
+def test_retry_crash_after_the_listing_records_the_reason(
+    client, gui_server, run_env, db_path, monkeypatch
+):
+    """The outer except must leave the outcome on the row, like every other path."""
+    seed_retry_row(db_path)
+    run_env(items=[jellyfin_item()], fresh_tags={"m1": "t1"})
+
+    def explode(ids):
+        raise RuntimeError("tag lookup exploded")
+
+    monkeypatch.setattr(jellyfin, "fetch_fresh_tags", explode)
+    gui_server.deps.retry_async = False
+
+    response = client.post(
+        f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 502
+    assert response.json() == {"error": "tag lookup exploded"}
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [
+        ("tag lookup exploded",)
+    ]
 
 
 def test_retry_unreadable_response_without_text_records_the_type(

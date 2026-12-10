@@ -159,9 +159,9 @@ what the container is doing:
 
 - **Status** — the last run (counts by movie/series, duration, start time, next
   scheduled run) and live progress while a run is in flight.
-- **Library** — the poster state table (`name`, `type`, IMDb id, image tag, last
-  update, last error) with search and filters, and a per-row **Retry** button
-  that force-refreshes one item.
+- **Library** — the poster state table (name, type, IMDb id, last update,
+  state) with search and filters, and a per-row **Retry** button that
+  force-refreshes one item; a failed row expands to show its last error.
 - **Logs** — a tail of the process log with a level filter.
 - **Settings** — the effective configuration, **read-only** (secrets redacted).
 
@@ -193,13 +193,21 @@ The GUI needs no API and no `API_PORT`; it serves its own `/health` on its port
 (loopback-only), and the image healthcheck tries `8080` and then `8081`, so a
 container running only the GUI is still healthy.
 
+Running the GUI without Docker needs a built SPA: `cd web && pnpm build`, then
+start the app with `GUI_DIST=web/dist`. The image copies `web/dist` to
+`gui_dist/`, which is the default when `GUI_DIST` is unset; with no built
+directory `/` answers 503 with the build command and `/api/*` still works.
+
 The GUI only runs in **continuous mode**: with `RUN_INTERVAL_MINUTES=0` the
 process does a single run and exits, so there is no long-lived process to serve
 it and the GUI does not start. The process logs a warning in that case.
 
-`name` and `type` in the library table are filled from Jellyfin on the first
-successful upload of an item; a row created by a failed first run shows them
-empty until a run or a retry succeeds.
+`name` and `type` in the library table are written from Jellyfin for the **whole
+library at the start of every run**, before any poster is fetched. A row
+therefore exists with its name and type even when that run's first fetch (or
+upload) for the item fails; the failure shows in the row's state and error
+detail instead. Only a run that aborts before that write — no library list, or
+no tag fetch — leaves the table as it was, and such a run skips pruning too.
 
 ## Project layout
 

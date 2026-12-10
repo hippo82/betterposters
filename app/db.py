@@ -95,17 +95,25 @@ def upsert_items(conn, items):
     """Write item metadata for a whole library run in a single transaction.
 
     Existing rows keep their image_tag, source_etag, updated_at, last_error and
-    error_at; new rows start with those columns NULL.
+    error_at; new rows start with those columns NULL. An item without an ``Id``
+    cannot be keyed at all and is skipped rather than aborting the run; a
+    missing ``Name``/``Type`` is stored as an empty string.
     """
-    rows = [
-        (
-            item["Id"],
-            (item.get("ProviderIds") or {}).get("Imdb") or None,
-            item["Name"],
-            item["Type"],
+    rows = []
+    for item in items:
+        item_id = item.get("Id")
+        if not item_id:
+            continue
+        rows.append(
+            (
+                item_id,
+                (item.get("ProviderIds") or {}).get("Imdb") or None,
+                item.get("Name") or "",
+                item.get("Type") or "",
+            )
         )
-        for item in items
-    ]
+    if not rows:
+        return
     conn.executemany(
         """
         INSERT INTO posters (item_id, imdb_id, name, type)

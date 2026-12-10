@@ -1,7 +1,8 @@
 # Web GUI for BetterPosters — design
 
 Date: 2026-12-07
-Status: proposed (awaiting approval)
+Status: implemented (this document is the design as approved; the shipped
+surface is described where it differs)
 Related: `docs/specs/2026-12-07-test-suite-design.md` (the suite this builds on)
 
 ## Intent
@@ -99,10 +100,33 @@ New modules and changes:
 | GET | `/api/status` | `last_result` + `progress` + `running` flag |
 | GET | `/api/items?offset=&limit=&q=&type=&state=` | paged rows from `posters`; `state` ∈ `all,ok,error` |
 | POST | `/api/items/{id}/refresh` | forced re-fetch and re-upload for one item; clears that item's cached btttr result first; `202` accepted, `409` when a run holds the lock, `404` for an unknown id, `503` when the database is unavailable. Outcome of the accepted retry is reported through the item row (`last_error`) and the log, not through the HTTP status: the work outlives the request. |
-| POST | `/api/run` | body `{"force": false}`; `202` started, `409`/`202 already running` when busy |
+| POST | `/api/run` | body `{"force": false}`; `202 {"status": "refresh started"}`, or `202 {"status": "already running"}` when a run holds the lock |
 | GET | `/api/logs?after=<id>&level=` | log entries newer than `id`, capped at 500 |
 | GET | `/api/settings` | read-only snapshot: server URL with the key redacted, interval, language, seasons flag, limits |
 | GET | `/` and assets | the SPA; unknown non-`/api` paths fall back to `index.html` |
+
+`GET /api/logs` answers the ring window plus the metadata the SPA pages with:
+
+```json
+{
+  "entries": [{"id": 41, "ts": "<iso>", "level": "ERROR", "name": "stderr", "message": "…"}],
+  "truncated": true,
+  "dropped": true,
+  "limited": false,
+  "epoch": "<uuid hex>",
+  "next_after": 41,
+  "oldest_id": 12
+}
+```
+
+- `epoch` identifies the process. Entry ids restart at 1 after a restart, so the
+  SPA compares the epoch before trusting a cursor and resets to `oldest_id` when
+  it changed.
+- `oldest_id` is the oldest id still retained, `null` when the ring is empty.
+- `dropped` means the caller's `after` cursor fell out of the ring, so lines were
+  lost; `limited` means more matches were pending than one page holds, so only
+  the newest were returned. `truncated` is `dropped or limited` and is the single
+  flag the SPA replaces its tail on.
 
 Every mutating request must carry `X-Requested-With: betterposters-gui`; the handler
 rejects others with `400`. The header forces a CORS preflight, which a hostile page

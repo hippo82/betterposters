@@ -297,6 +297,10 @@ def retry_item(
         started_at=datetime.now(timezone.utc).isoformat(),
         reason="gui-retry",
     )
+    # Set once a specific reason has been written to the row. The unreadable-
+    # response branch re-raises into the outer handler, which otherwise records
+    # its own (less precise) reason and overwrites the recorded one.
+    recorded = False
     try:
         try:
             try:
@@ -312,6 +316,7 @@ def retry_item(
                 if len(reason) > 200:
                     reason = reason[:199] + "…"
                 _record_retry_failure(item_id, reason)
+                recorded = True
                 raise
             if items is None:
                 reason = "Jellyfin library unreachable"
@@ -379,6 +384,10 @@ def retry_item(
             detail = str(exc).strip() or type(exc).__name__
             if len(detail) > 200:
                 detail = detail[:199] + "…"
+            # Every other failure path records its reason, so the row must carry
+            # this one too - unless the re-raised branch above already did.
+            if not recorded:
+                _record_retry_failure(item_id, detail)
             return {"status": "error", "error": detail}
     finally:
         _publish_progress(running=False, phase=None)

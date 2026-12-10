@@ -35,6 +35,13 @@ from urllib.parse import parse_qs
 from . import config, db
 from .net import is_loopback
 
+# The access log writes to the stderr captured at import, not to the current
+# ``sys.stderr``: when the GUI is enabled, ``logbuf.install()`` replaces
+# ``sys.stderr`` with a tee that files every line as ERROR, and an access line
+# per ``/status`` poll would flood the GUI's log view with false errors. The
+# container log still gets the line either way.
+_STDERR = sys.stderr
+
 
 class ApiDeps:
     """Dependencies injected by main.py (avoids circular imports)."""
@@ -140,7 +147,7 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         # keep healthcheck polling out of the logs
         if self.path.split("?")[0] not in ("/health", "/api/health"):
-            sys.stderr.write("api %s - %s\n" % (self.address_string(), fmt % args))
+            _STDERR.write("api %s - %s\n" % (self.address_string(), fmt % args))
 
     def _send(self, code, payload, retry_after=None, extra_headers=None):
         self._last_status = code

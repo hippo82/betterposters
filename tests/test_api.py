@@ -14,7 +14,7 @@ import time
 import pytest
 import requests
 
-from app import api, config
+from app import api, config, logbuf
 
 TOKEN = "secret"  # api_state pins config.API_TOKEN to this value
 AUTH = {"X-API-Token": TOKEN}
@@ -97,6 +97,31 @@ def test_health_from_loopback(client, server, api_log_calls, api_logged):
     # wait makes the absence check fail if the handler logs after responding.
     assert api_logged.wait(0.2) is False, f"health request was logged: {api_log_calls}"
     assert api_log_calls == []
+
+
+def test_access_lines_stay_out_of_the_gui_log(client, server):
+    """Access lines must reach the container log, not the GUI's ring.
+
+    ``logbuf.install`` tees ``sys.stderr`` and files every line from it as
+    ERROR, so a handler that writes its access log through the module-level
+    ``sys.stderr`` turns each ``/status`` poll into a false ``ERROR`` entry.
+    """
+    base_url, _ = server
+    buffer = logbuf.LogBuffer()
+    handle = logbuf.install(buffer)
+    try:
+        response = client.get(f"{base_url}/status", headers=AUTH, timeout=5)
+    finally:
+        handle.remove()
+
+    assert response.status_code == 200
+    assert response.json()["updated"] == 3
+    entries = buffer.since(after_id=0, limit=buffer.maxlen).entries
+    assert [
+        entry
+        for entry in entries
+        if entry["level"] == "ERROR" and "api " in entry["message"]
+    ] == []
 
 
 def test_health_rejected_for_non_loopback():

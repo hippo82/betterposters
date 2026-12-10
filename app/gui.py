@@ -288,6 +288,10 @@ def _is_within(path: Path, root: Path) -> bool:
 
 class GuiHandler(http.server.BaseHTTPRequestHandler):
     server_version = "BetterPostersGUI/1.0"
+    # No interpreter version in the Server header: the console is an appliance,
+    # and "what Python is this" is a free fingerprinting hint for nobody's
+    # benefit.
+    sys_version = ""
 
     @property
     def deps(self) -> GuiDeps:
