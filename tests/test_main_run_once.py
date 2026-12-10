@@ -318,6 +318,31 @@ def test_jellyfin_unreachable_returns_1_without_pruning(run_env, db_path):
     assert main.last_result["error_reason"] == "Jellyfin library unreachable"
 
 
+def test_a_rejected_key_returns_1_and_leaves_the_database_alone(
+    run_env, db_path, monkeypatch
+):
+    """A wrong key is a configuration error: same shape as "not configured"."""
+    seed(db_path, "m9", "tt9", "t9", "e9")
+    rows_before = fetch_all(db_path, "SELECT * FROM posters")
+    run_env(items=[])
+
+    def rejected(cfg=None):
+        raise jellyfin.JellyfinAuthError("Jellyfin rejected the API key (HTTP 401)")
+
+    monkeypatch.setattr(jellyfin, "get_media_items", rejected)
+
+    assert main.run_once(False) == 1
+
+    assert main.last_result["errors"] == 0
+    assert main.last_result["updated"] == 0
+    assert main.last_result["skipped"] == 0
+    assert main.last_result["error_reason"] == "Jellyfin rejected the API key"
+    assert main.progress["reason"] == "Jellyfin rejected the API key"
+    assert main.progress["running"] is False
+    # the library was never read, so nothing is upserted and nothing is pruned
+    assert fetch_all(db_path, "SELECT * FROM posters") == rows_before
+
+
 def test_tag_fetch_failure_returns_1_without_pruning(run_env, db_path):
     seed(db_path, "m9", "tt9", "t9", "e9")
     run_env(items=[item("m1", imdb="tt1")], fresh_tags=None)

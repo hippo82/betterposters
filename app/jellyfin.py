@@ -33,8 +33,21 @@ def _headers(cfg: Settings) -> dict[str, str]:
     }
 
 
+class JellyfinAuthError(Exception):
+    """Jellyfin refused the API key (HTTP 401/403).
+
+    Kept apart from a ``None`` return, which means the server could not be
+    reached or answered with some other error: "the key is wrong" must not be
+    reported as "the library is unreachable", because the fix is different.
+    """
+
+
 def get_media_items(cfg: Settings | None = None):
     """Returns the library items, or None when Jellyfin is unreachable/errors.
+
+    Raises :class:`JellyfinAuthError` when the server rejects the key instead of
+    returning ``None``: a refused key is a configuration error, not a network
+    one.
 
     When the snapshot's ``update_seasons`` is enabled, Season items are included
     as well and are given the IMDb id of their parent series so they receive the
@@ -53,6 +66,10 @@ def get_media_items(cfg: Settings | None = None):
     except requests.exceptions.RequestException as e:
         print(f"Error fetching library from Jellyfin: {e}")
         return None
+    if response.status_code in (401, 403):
+        raise JellyfinAuthError(
+            f"Jellyfin rejected the API key (HTTP {response.status_code})"
+        )
     if response.status_code != 200:
         print(f"Error fetching library from Jellyfin: {response.status_code}")
         return None

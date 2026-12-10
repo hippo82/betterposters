@@ -93,6 +93,17 @@ def test_returns_none_on_http_error(fake):
     assert jellyfin.get_media_items() is None
 
 
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_refused_key_raises_auth_error(fake, status):
+    """A rejected key must not look like an unreachable server."""
+    fake.queue(FakeResponse(status, json_data={}))
+
+    with pytest.raises(jellyfin.JellyfinAuthError) as excinfo:
+        jellyfin.get_media_items()
+
+    assert str(excinfo.value) == f"Jellyfin rejected the API key (HTTP {status})"
+
+
 def test_returns_none_on_network_error(fake, monkeypatch):
     def explode(url, **kwargs):
         raise requests.exceptions.ConnectionError("connection refused")

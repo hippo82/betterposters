@@ -950,6 +950,29 @@ def test_retry_jellyfin_unavailable_records_error(client, gui_server, run_env, d
     ]
 
 
+def test_retry_with_a_rejected_key_blames_the_key_not_the_network(
+    client, gui_server, run_env, db_path, monkeypatch
+):
+    seed_retry_row(db_path)
+    run_env(items=[jellyfin_item()])
+
+    def rejected():
+        raise jellyfin.JellyfinAuthError("Jellyfin rejected the API key (HTTP 401)")
+
+    monkeypatch.setattr(jellyfin, "get_media_items", rejected)
+    gui_server.deps.retry_async = False
+
+    response = client.post(
+        f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 502
+    assert response.json() == {"error": "Jellyfin rejected the API key (HTTP 401)"}
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [
+        ("Jellyfin rejected the API key (HTTP 401)",)
+    ]
+
+
 def test_retry_real_item_non_json_is_502(
     client, gui_server, run_env, db_path, monkeypatch
 ):
@@ -1198,6 +1221,34 @@ class ProbeRecorder:
         return outcome
 
 
+class AuthAwareProbe:
+    """Jellyfin as it behaves: ``/System/Info/Public`` answers anyone,
+    ``/System/Info`` only for a key it knows.
+
+    A probe that targets the public endpoint therefore passes with any key,
+    which is the defect this double exists to catch: a scripted queue cannot
+    tell the two endpoints apart.
+    """
+
+    ACCEPTED = "accepted-key"
+
+    def __init__(self):
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append(url)
+        if url.endswith("/System/Info/Public"):
+            return ProbeResponse(payload={"ServerName": "Public"})
+        if url.endswith("/System/Info"):
+            expected = f'MediaBrowser Token="{self.ACCEPTED}"'
+            if kwargs["headers"]["Authorization"] == expected:
+                return ProbeResponse(
+                    payload={"ServerName": "Living Room", "Version": "10.10.3"}
+                )
+            return ProbeResponse(status_code=401)
+        return ProbeResponse(status_code=404)
+
+
 @contextlib.contextmanager
 def serving_api():
     """The real public API handler on loopback, wired to the token store."""
@@ -1437,11 +1488,59 @@ def test_the_jellyfin_probe_uses_the_stored_pair(
     assert response.status_code == 200
     assert response.json() == {"ok": True, "name": "Living Room", "version": "10.10.3"}
     (call,) = recorder.calls
-    assert call["url"] == "http://jellyfin.example/System/Info/Public"
+    assert call["url"] == "http://jellyfin.example/System/Info"
     assert call["headers"]["Authorization"] == 'MediaBrowser Token="stored-key"'
     assert call["timeout"] == 5
     assert call["allow_redirects"] is False
     assert "stored-key" not in response.text
+
+
+def test_the_probe_reads_the_name_and_version_from_the_authenticated_endpoint(
+    client, gui_server, db_path, monkeypatch
+):
+    store_settings(
+        db_path,
+        jellyfin_url="http://jellyfin.example",
+        jellyfin_api_key=AuthAwareProbe.ACCEPTED,
+    )
+    probe = AuthAwareProbe()
+    monkeypatch.setattr(gui, "PROBE_SESSION", probe)
+
+    response = client.post(
+        f"{gui_server.url}/api/settings/test-jellyfin", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "name": "Living Room", "version": "10.10.3"}
+    assert probe.calls == ["http://jellyfin.example/System/Info"]
+
+
+def test_the_probe_refuses_a_key_the_server_does_not_accept(
+    client, gui_server, db_path, monkeypatch
+):
+    """A key Jellyfin never issued must not read as "Connected".
+
+    ``/System/Info/Public`` answers 200 to this key too, so this test fails if
+    the probe goes back to the unauthenticated endpoint.
+    """
+    store_settings(
+        db_path,
+        jellyfin_url="http://jellyfin.example",
+        jellyfin_api_key="not-a-key-the-server-knows",
+    )
+    probe = AuthAwareProbe()
+    monkeypatch.setattr(gui, "PROBE_SESSION", probe)
+
+    response = client.post(
+        f"{gui_server.url}/api/settings/test-jellyfin", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": False,
+        "error": "Jellyfin rejected the API key (HTTP 401)",
+    }
+    assert probe.calls == ["http://jellyfin.example/System/Info"]
 
 
 def test_the_jellyfin_probe_tests_a_candidate_pair_without_saving_it(
@@ -1467,7 +1566,7 @@ def test_the_jellyfin_probe_tests_a_candidate_pair_without_saving_it(
     assert response.status_code == 200
     assert response.json()["ok"] is True
     (call,) = recorder.calls
-    assert call["url"] == "http://candidate.example/System/Info/Public"
+    assert call["url"] == "http://candidate.example/System/Info"
     assert call["headers"]["Authorization"] == 'MediaBrowser Token="candidate-key"'
     assert "candidate-key" not in response.text
     assert fetch_all(
@@ -1483,7 +1582,11 @@ def test_the_jellyfin_probe_tests_a_candidate_pair_without_saving_it(
             "ConnectionError",
             id="unreachable",
         ),
-        pytest.param(ProbeResponse(status_code=401), "HTTP 401", id="rejected"),
+        pytest.param(
+            ProbeResponse(status_code=401),
+            "Jellyfin rejected the API key (HTTP 401)",
+            id="rejected",
+        ),
         pytest.param(ProbeResponse(payload=None), "non-JSON", id="not-json"),
         pytest.param(ProbeResponse(payload=[1, 2]), "unexpected", id="not-an-object"),
     ],
@@ -1537,7 +1640,7 @@ def test_the_probe_follows_a_same_host_redirect(
         db_path, jellyfin_url="http://jellyfin.example", jellyfin_api_key=SECRET_KEY
     )
     recorder = ProbeRecorder(
-        ProbeResponse(status_code=302, location="/System/Info/Public?moved=1"),
+        ProbeResponse(status_code=302, location="/System/Info?moved=1"),
         ProbeResponse(payload={"ServerName": "S", "Version": "2"}),
     )
     monkeypatch.setattr(gui, "PROBE_SESSION", recorder)
@@ -1548,8 +1651,8 @@ def test_the_probe_follows_a_same_host_redirect(
 
     assert body["ok"] is True
     assert [call["url"] for call in recorder.calls] == [
-        "http://jellyfin.example/System/Info/Public",
-        "http://jellyfin.example/System/Info/Public?moved=1",
+        "http://jellyfin.example/System/Info",
+        "http://jellyfin.example/System/Info?moved=1",
     ]
 
 

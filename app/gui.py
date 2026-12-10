@@ -39,7 +39,7 @@ may name a key) - also require ``X-Requested-With: betterposters-gui`` and, when
 ``Origin`` is present, the GUI's own origin or a ``GUI_DEV_ORIGIN`` entry. The
 probe reads the stored row when the body names no value, follows redirects only
 within the configured host, and answers ``{"ok": false}`` instead of raising
-when the server is unreachable.
+when the server is unreachable or refuses the key.
 
 A snapshot download is host-only like every route and takes exactly one path
 segment: the name is matched against the pattern ``app.backup`` writes and then
@@ -300,7 +300,12 @@ def _probe_error(exc: Exception) -> str:
 
 
 def _jellyfin_probe(url: str, api_key: str) -> dict[str, Any]:
-    """Probe ``GET /System/Info/Public``; a result dict, never an exception.
+    """Probe ``GET /System/Info``; a result dict, never an exception.
+
+    ``/System/Info/Public`` answers 200 for every caller, key or not, so it can
+    only prove the server is up. ``/System/Info`` is the authenticated one: it
+    carries ``ServerName`` and ``Version`` as well, and answers 401/403 for a key
+    the server does not accept - which is what the form is asking about.
 
     Redirects are not followed automatically: a 3xx is followed only when it
     stays on the configured host, because the probe must not become a request to
@@ -314,7 +319,7 @@ def _jellyfin_probe(url: str, api_key: str) -> dict[str, Any]:
     if problem:
         return {"ok": False, "error": f"Jellyfin URL {problem}"}
 
-    target = f"{base}/System/Info/Public"
+    target = f"{base}/System/Info"
     origin = _origin(target)
     headers = {
         "Authorization": f'MediaBrowser Token="{api_key}"',
@@ -342,6 +347,11 @@ def _jellyfin_probe(url: str, api_key: str) -> dict[str, Any]:
     else:
         return {"ok": False, "error": "Jellyfin redirected too many times"}
 
+    if response.status_code in (401, 403):
+        return {
+            "ok": False,
+            "error": f"Jellyfin rejected the API key (HTTP {response.status_code})",
+        }
     if response.status_code != 200:
         return {"ok": False, "error": f"Jellyfin returned HTTP {response.status_code}"}
     try:

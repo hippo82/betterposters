@@ -54,6 +54,9 @@ UNCONFIGURED = "Jellyfin is not configured"
 # run is in flight.
 LIBRARY_UNREACHABLE = "Jellyfin library unreachable"
 TAG_FETCH_FAILED = "Jellyfin tag fetch failed"
+# The key is wrong, not the network: the operator has something to fix, and the
+# generic "unreachable" would send them looking at the server instead.
+AUTH_REJECTED = "Jellyfin rejected the API key"
 
 
 def _setup_logging():
@@ -407,6 +410,13 @@ def retry_item(
         try:
             try:
                 items = jellyfin.get_media_items()
+            except jellyfin.JellyfinAuthError as exc:
+                # A refused key is neither "unreachable" nor "unreadable": the
+                # row must say what the operator has to fix.
+                reason = str(exc).strip() or AUTH_REJECTED
+                _record_retry_failure(item_id, reason)
+                logger.warning("Retry for %s failed: %s", item_id, reason)
+                return {"status": "error", "error": reason}
             except Exception as exc:
                 # A None return means "unreachable"; an exception here is a
                 # response that arrived but could not be read. Keep the two
@@ -533,7 +543,24 @@ def run_once(force, reason="scheduled"):
 
     opts = cfg.poster_options()
     opts_hash = posters.options_hash(opts)
-    items = jellyfin.get_media_items(cfg)
+    try:
+        items = jellyfin.get_media_items(cfg)
+    except jellyfin.JellyfinAuthError:
+        # Same shape as the unconfigured branch: the library was never read, so
+        # no upsert, no error row and no pruning. Reporting it as "unreachable"
+        # would blame the network for a key the server refused.
+        conn.close()
+        print(f"Skipping run ({reason}): {AUTH_REJECTED}.")
+        _publish_result(0, 0, 0, started, error_reason=AUTH_REJECTED)
+        _publish_progress(
+            running=False,
+            phase=None,
+            total=0,
+            processed=0,
+            started_at=None,
+            reason=AUTH_REJECTED,
+        )
+        return 1
 
     if items is None:
         print("Jellyfin library unreachable — skipping run (no pruning).")
