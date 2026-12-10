@@ -10,6 +10,9 @@ load_dotenv()
 SERVER_URL = os.getenv("SERVER_URL", "").rstrip("/")
 API_KEY = os.getenv("API_KEY", "")
 DB_PATH = os.getenv("DB_PATH", "betterposters.db")
+# where the manual snapshots live; empty = the ``backups`` directory next to the
+# database, i.e. inside the existing data volume in the container
+BACKUP_DIR = os.getenv("BACKUP_DIR", "")
 POSTER_LANG = os.getenv("POSTER_LANG", "en")
 # also refresh Season posters with their series poster (home screen shows
 # season covers for series, e.g. "Recently Added")

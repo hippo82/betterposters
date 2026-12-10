@@ -17,6 +17,9 @@ Routes (all guarded by the ``Host`` allowlist, except ``/health``):
   POST /api/tokens   issue a token; the plaintext is returned once (custom header)
   DELETE /api/tokens/{id}  revoke one token, 204 (custom header required)
   GET /api/info      public URLs, versions and masked curl examples
+  POST /api/backup   snapshot the database now, keep the newest five (custom header)
+  GET /api/backups   the snapshot list, newest first
+  GET /api/backups/{name}  download one snapshot, as an attachment
   POST /api/run      start one run in a daemon thread (custom header required)
   POST /api/items/{id}/refresh  force-refresh one item (custom header required)
   GET /api/preview/poster/{imdb_id}?<opts>  the btttr.cc image, proxied read-only
@@ -31,12 +34,17 @@ Configuration (in config.py):
   GUI_DEV_ORIGIN      reserved for the mutating routes and the vite dev server
 
 The mutating routes - the settings PATCH, the token POST and DELETE, the item
-refresh, ``/api/run`` and the Jellyfin probe (whose body may name a key) - also
-require ``X-Requested-With: betterposters-gui`` and, when ``Origin`` is present,
-the GUI's own origin or a ``GUI_DEV_ORIGIN`` entry. The probe reads the stored
-row when the body names no value, follows redirects only within the configured
-host, and answers ``{"ok": false}`` instead of raising when the server is
-unreachable.
+refresh, ``/api/run``, ``POST /api/backup`` and the Jellyfin probe (whose body
+may name a key) - also require ``X-Requested-With: betterposters-gui`` and, when
+``Origin`` is present, the GUI's own origin or a ``GUI_DEV_ORIGIN`` entry. The
+probe reads the stored row when the body names no value, follows redirects only
+within the configured host, and answers ``{"ok": false}`` instead of raising
+when the server is unreachable.
+
+A snapshot download is host-only like every route and takes exactly one path
+segment: the name is matched against the pattern ``app.backup`` writes and then
+resolved against the backup directory, so a traversal or a symlink leaving that
+directory is a 400 before any file is opened.
 
 The preview routes are reads: they proxy exactly two upstreams - ``btttr.cc``
 and the configured Jellyfin URL - and no request parameter can name a third.
@@ -52,6 +60,7 @@ import json
 import logging
 import mimetypes
 import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -63,7 +72,7 @@ from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
 
 import requests
 
-from . import config, db, logbuf, posters, settings, tokens
+from . import backup, config, db, logbuf, posters, settings, tokens
 from .net import is_loopback
 from .posters import PosterOptions
 from .settings import Settings
@@ -74,6 +83,10 @@ _MUTATION_HEADER = "X-Requested-With"
 _MUTATION_VALUE = "betterposters-gui"
 _RETRY_PREFIX = "/api/items/"
 _RETRY_SUFFIX = "/refresh"
+_BACKUPS_PREFIX = "/api/backups/"
+# A database snapshot is streamed, not read into memory: the library and its
+# settings can outgrow a request body that is comfortable to hold twice.
+_DOWNLOAD_CHUNK = 64 * 1024
 _MAX_BODY = 64 * 1024
 _PROBE_TIMEOUT = 5.0
 _MAX_PROBE_REDIRECTS = 3
@@ -120,6 +133,8 @@ _EXACT_METHODS: dict[str, str] = {
     "/api/tokens": "GET, POST",
     "/api/run": "POST",
     "/api/info": "GET",
+    "/api/backup": "POST",
+    "/api/backups": "GET",
 }
 _READ_ONLY_FALLBACK = "GET, POST"
 
@@ -201,6 +216,22 @@ def _token_id(path: str) -> str | None:
     return unquote(raw)
 
 
+def _backup_name(path: str) -> str | None:
+    """``/api/backups/<name>`` -> the decoded ``<name>``; ``None`` for other paths.
+
+    The name is decoded here and validated in ``app.backup``: an encoded
+    separator (``%2f``) becomes one, fails the name pattern and is answered with
+    a 400. A raw second segment keeps the trailing path and fails the same way,
+    so this route never reaches outside the backup directory.
+    """
+    if not path.startswith(_BACKUPS_PREFIX):
+        return None
+    raw = path[len(_BACKUPS_PREFIX) :]
+    if not raw:
+        return None
+    return unquote(raw)
+
+
 def _allowed_methods(path: str) -> str:
     """The ``Allow`` header for a path that was asked with the wrong method.
 
@@ -217,6 +248,8 @@ def _allowed_methods(path: str) -> str:
         return "DELETE"
     if _retry_item_id(path) is not None:
         return "POST"
+    if _backup_name(path) is not None:
+        return "GET"
     if path.startswith((_POSTER_PREVIEW_PREFIX, _JELLYFIN_PREVIEW_PREFIX)):
         return "GET"
     return _READ_ONLY_FALLBACK
@@ -775,6 +808,10 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             self._handle_tokens_list()
         elif path == "/api/info":
             self._handle_info()
+        elif path == "/api/backups":
+            self._handle_backups_list()
+        elif _backup_name(path) is not None:
+            self._handle_backup_download(path)
         elif path.startswith("/api/preview/"):
             self._handle_preview(path, query)
         elif path == "/api" or path.startswith("/api/"):
@@ -972,6 +1009,90 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
                 },
             },
         )
+
+    def _handle_backup_create(self) -> None:
+        """Snapshot the database; 201 with the new row, or the reason it failed.
+
+        The backup module owns the disk: this route only maps its typed
+        failures to a status, because a full volume has to be told apart from a
+        database that cannot be read.
+        """
+        if not self._mutation_guard():
+            return
+        self._discard_body()
+        try:
+            name = backup.create()
+        except FileNotFoundError:
+            self._send(503, {"error": "database unavailable"})
+            return
+        except backup.DiskFullError:
+            logger.error("Could not create a database snapshot: the disk is full")
+            self._send(507, {"error": "not enough disk space for a backup"})
+            return
+        except backup.BackupError:
+            logger.exception("Could not create a database snapshot")
+            self._send(500, {"error": "could not write the backup"})
+            return
+        try:
+            entry = backup.describe(name)
+        except (OSError, ValueError):
+            logger.exception("The snapshot %s vanished after it was created", name)
+            self._send(500, {"error": "could not write the backup"})
+            return
+        self._send(201, entry)
+
+    def _handle_backups_list(self) -> None:
+        try:
+            rows = backup.list_backups()
+        except OSError:
+            logger.warning("The backup directory is unavailable", exc_info=True)
+            self._send(503, {"error": "backup directory unavailable"})
+            return
+        self._send(200, {"backups": rows})
+
+    def _handle_backup_download(self, path: str) -> None:
+        """Serve one snapshot as a download; a bad or escaping name is a 400."""
+        name = _backup_name(path) or ""
+        try:
+            target = backup.path_for(name)
+        except ValueError:
+            self._send(400, {"error": "invalid backup name"})
+            return
+        if not target.is_file():
+            self._send(404, {"error": "backup not found"})
+            return
+        self._send_backup_file(target, name)
+
+    def _send_backup_file(self, path: Path, name: str) -> None:
+        """Stream a snapshot with an attachment disposition.
+
+        ``name`` has already passed the pattern, so it can go into the header
+        as-is: it holds no quote, separator or newline. The body is copied in
+        chunks so a large database is never held in memory beside the copy the
+        client is receiving.
+        """
+        try:
+            size = path.stat().st_size
+            handle = path.open("rb")
+        except OSError:
+            logger.warning("Could not open the snapshot %s", name, exc_info=True)
+            self._send(503, {"error": "backup unavailable"})
+            return
+        with handle:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            try:
+                shutil.copyfileobj(handle, self.wfile, _DOWNLOAD_CHUNK)
+            except OSError:
+                # The client went away mid-download; the response line is
+                # already sent, so there is nothing left to report.
+                logger.warning("The client aborted the download of %s", name)
+                self.close_connection = True
 
     def _send_preview(self, content_type: str, body: bytes) -> None:
         """A proxied image: the upstream type, but never a cached one."""
@@ -1286,6 +1407,9 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         path = _request_target(self.path)[0]
         if path == "/api/run":
             self._handle_run()
+            return
+        if path == "/api/backup":
+            self._handle_backup_create()
             return
         if path == "/api/settings/test-jellyfin":
             self._handle_test_jellyfin()

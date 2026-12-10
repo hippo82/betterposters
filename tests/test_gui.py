@@ -12,16 +12,31 @@ import contextlib
 import hashlib
 import http.client
 import http.server
+import re
 import socket
+import sqlite3
 import threading
 import time
 import types
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 import requests
 
-from app import api, btttr, config, db, gui, jellyfin, logbuf, main, settings, tokens
+from app import (
+    api,
+    backup,
+    btttr,
+    config,
+    db,
+    gui,
+    jellyfin,
+    logbuf,
+    main,
+    settings,
+    tokens,
+)
 from app.posters import options_hash
 
 from tests.support import fetch_all
@@ -1757,6 +1772,11 @@ def test_info_falls_back_to_the_request_host_and_api_port(
         pytest.param("/api/items/id-1/refresh", "POST", id="refresh-one-item"),
         pytest.param("/api/logs", "GET", id="logs"),
         pytest.param("/api/info", "GET", id="info"),
+        pytest.param("/api/backup", "POST", id="backup-create"),
+        pytest.param("/api/backups", "GET", id="backups-list"),
+        pytest.param(
+            "/api/backups/betterposters-20260101-000000.db", "GET", id="backup-download"
+        ),
         pytest.param("/api/preview/poster/tt1", "GET", id="poster-preview"),
         pytest.param("/api/preview/jellyfin/" + "a" * 32, "GET", id="jellyfin-preview"),
         pytest.param("/health", "GET", id="health"),
@@ -2392,3 +2412,181 @@ def test_a_target_urlsplit_cannot_parse_is_answered_not_dropped(gui_server, meth
     assert data.startswith(b"HTTP/1.")
     assert data.split(b" ", 2)[1] in (b"200", b"404", b"405", b"503")
     assert b"BetterPostersGUI/1.0" in data
+
+
+# --- backups ---------------------------------------------------------------
+
+BACKUP_NAME_PATTERN = r"^betterposters-\d{8}-\d{6}\.db$"
+
+
+def raw_get(gui_server, target: bytes) -> bytes:
+    """One raw ``GET`` so no client normalises the target before the server."""
+    port = int(gui_server.url.rsplit(":", 1)[1])
+    request = (
+        b"GET "
+        + target
+        + b" HTTP/1.1\r\nHost: 127.0.0.1:"
+        + str(port).encode()
+        + b"\r\nConnection: close\r\n\r\n"
+    )
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(request)
+        data = b""
+        while chunk := sock.recv(4096):
+            data += chunk
+    return data
+
+
+def test_backup_create_list_and_download(client, gui_server, db_path, tmp_path):
+    seed(db_path, "Alien", "Zulu")
+
+    created = client.post(f"{gui_server.url}/api/backup", headers=HDR, timeout=5)
+
+    assert created.status_code == 201
+    entry = created.json()
+    assert re.fullmatch(BACKUP_NAME_PATTERN, entry["name"])
+    assert set(entry) == {"name", "size", "created_at"}
+
+    listing = client.get(f"{gui_server.url}/api/backups", timeout=5)
+    assert listing.status_code == 200
+    assert listing.json() == {"backups": [entry]}
+
+    download = client.get(f"{gui_server.url}/api/backups/{entry['name']}", timeout=5)
+    assert download.status_code == 200
+    assert download.headers["Content-Type"] == "application/octet-stream"
+    assert (
+        download.headers["Content-Disposition"]
+        == f'attachment; filename="{entry["name"]}"'
+    )
+    assert download.headers["Cache-Control"] == "no-store"
+    assert download.headers["X-Content-Type-Options"] == "nosniff"
+    assert len(download.content) == entry["size"]
+
+    copy_path = tmp_path / "downloaded.db"
+    copy_path.write_bytes(download.content)
+    copy = sqlite3.connect(copy_path)
+    try:
+        assert copy.execute("SELECT COUNT(*) FROM posters").fetchone()[0] == 2
+    finally:
+        copy.close()
+
+
+def test_backup_create_requires_the_custom_header(client, gui_server, db_path):
+    seed(db_path, "Alien")
+
+    response = client.post(f"{gui_server.url}/api/backup", timeout=5)
+
+    assert response.status_code == 400
+    assert response.json() == {"error": "missing X-Requested-With header"}
+    assert backup.list_backups() == []
+
+
+def test_backup_create_maps_a_full_disk_to_507(
+    client, gui_server, db_path, monkeypatch
+):
+    seed(db_path, "Alien")
+
+    def full_disk(source, target):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(backup, "_copy", full_disk)
+
+    response = client.post(f"{gui_server.url}/api/backup", headers=HDR, timeout=5)
+
+    assert response.status_code == 507
+    assert response.json() == {"error": "not enough disk space for a backup"}
+    # The reserved, never-written file is removed: no half a snapshot is left
+    # behind for the list (and a later download) to find.
+    assert list(backup.backup_dir().iterdir()) == []
+
+
+def test_backup_create_without_a_database_is_503(
+    client, gui_server, tmp_path, monkeypatch
+):
+    missing = tmp_path / "missing.db"
+    monkeypatch.setattr(config, "DB_PATH", str(missing))
+
+    response = client.post(f"{gui_server.url}/api/backup", headers=HDR, timeout=5)
+
+    assert response.status_code == 503
+    assert response.json() == {"error": "database unavailable"}
+    assert missing.exists() is False
+
+
+def test_backup_list_creates_the_missing_directory(client, gui_server, db_path):
+    directory = Path(db_path).parent / "backups"
+    assert directory.exists() is False
+
+    response = client.get(f"{gui_server.url}/api/backups", timeout=5)
+
+    assert response.status_code == 200
+    assert response.json() == {"backups": []}
+    assert directory.is_dir()
+
+
+def test_backup_download_of_an_unknown_snapshot_is_404(client, gui_server):
+    response = client.get(
+        f"{gui_server.url}/api/backups/betterposters-20260101-000000.db", timeout=5
+    )
+
+    assert response.status_code == 404
+    assert response.json() == {"error": "backup not found"}
+
+
+def test_backup_download_rejects_a_name_that_is_not_a_snapshot(client, gui_server):
+    response = client.get(f"{gui_server.url}/api/backups/notes.txt", timeout=5)
+
+    assert response.status_code == 400
+    assert response.json() == {"error": "invalid backup name"}
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        pytest.param(
+            b"/api/backups/..%2fbetterposters-20260101-000000.db", id="encoded-slash"
+        ),
+        pytest.param(
+            b"/api/backups/%2e%2e%2fbetterposters-20260101-000000.db",
+            id="encoded-dots",
+        ),
+        pytest.param(b"/api/backups/%2Fetc%2Fpasswd", id="encoded-absolute"),
+        pytest.param(
+            b"/api/backups/../betterposters-20260101-000000.db", id="raw-dotdot"
+        ),
+    ],
+)
+def test_backup_download_rejects_percent_encoded_traversal(gui_server, target):
+    data = raw_get(gui_server, target)
+
+    assert data.startswith(b"HTTP/1.")
+    assert data.split(b" ", 2)[1] in (b"400", b"404")
+    assert b"root:" not in data
+
+
+def test_backup_download_refuses_a_symlink_out_of_the_directory(
+    client, gui_server, tmp_path
+):
+    outside = tmp_path / "outside.db"
+    outside.write_bytes(b"NOT A SNAPSHOT")
+    link = backup.backup_dir() / "betterposters-20260101-000000.db"
+    link.symlink_to(outside)
+
+    response = client.get(f"{gui_server.url}/api/backups/{link.name}", timeout=5)
+
+    assert response.status_code == 400
+    assert b"NOT A SNAPSHOT" not in response.content
+
+
+def test_backup_list_reports_an_unusable_directory_as_503(
+    client, gui_server, monkeypatch
+):
+    def unreadable():
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(backup, "list_backups", unreadable)
+
+    response = client.get(f"{gui_server.url}/api/backups", timeout=5)
+
+    assert response.status_code == 503
+    assert response.json() == {"error": "backup directory unavailable"}
