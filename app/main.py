@@ -171,6 +171,10 @@ def _publish_result(updated, skipped, failed, started, by_type=None, error_reaso
     not start (unconfigured, unreachable library, failed tag fetch) has no item
     to count as failed, so it reports ``failed=0`` and names its reason here.
     A run that did its work passes nothing, and the field goes back to null.
+
+    The console's cached Jellyfin covers are dropped only when ``updated`` is
+    positive: that is the only case where a run has made one of them stale, and
+    a no-op run must not throw the cache away.
     """
     now = datetime.now(timezone.utc)
     snapshot = {
@@ -202,12 +206,14 @@ def _publish_result(updated, skipped, failed, started, by_type=None, error_reaso
         last_result.clear()
         last_result.update(snapshot)
     # After the swap: a run that uploaded a poster has just made every cached
-    # Jellyfin cover of that item stale.
-    _invalidate_jellyfin_covers()
+    # Jellyfin cover of that item stale. A run that uploaded nothing changed no
+    # cover, so the cache survives it.
+    if updated > 0:
+        _invalidate_jellyfin_covers()
 
 
 def _invalidate_jellyfin_covers() -> None:
-    """Drop the console's cached Jellyfin covers after a published result.
+    """Drop the console's cached Jellyfin covers after a run uploaded a poster.
 
     A cover is cached under ``(item_id, settings revision)``, and a run changes
     no setting: without this, a poster the run just uploaded would be served

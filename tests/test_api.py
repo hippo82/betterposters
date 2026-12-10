@@ -594,6 +594,23 @@ def test_metrics_text_formats_missing_values_as_zero():
     assert "last_run_timestamp_seconds 0\n" in text
 
 
+@pytest.mark.parametrize(
+    ("error_reason", "expected"),
+    [
+        (None, 1),
+        ("Jellyfin library unreachable", 0),
+    ],
+    ids=["healthy", "could-not-start"],
+)
+def test_metrics_run_ok_reports_whether_the_last_run_started(error_reason, expected):
+    """``errors`` stays 0 when a run cannot start, so alerting needs this gauge."""
+    text = api._metrics_text({"errors": 0, "error_reason": error_reason}, 0.0)
+
+    assert "# HELP betterposters_run_ok " in text
+    assert "# TYPE betterposters_run_ok gauge\n" in text
+    assert f"betterposters_run_ok {expected}\n" in text
+
+
 def test_api_disabled_without_token(client, server, monkeypatch):
     base_url, _ = server
     monkeypatch.setattr(config, "API_TOKEN", "")

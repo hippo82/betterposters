@@ -2550,15 +2550,34 @@ def test_a_run_drops_the_cached_jellyfin_covers(run_env, monkeypatch):
     """
     gui.PREVIEW_CACHE.put(("jellyfin", "m1", 0), "image/webp", b"stale-cover")
     gui.PREVIEW_CACHE.put(("poster", "tt1", "hash"), "image/webp", b"poster")
-    run_env(items=[], fresh_tags={})
+    run_env(
+        items=[jellyfin_item()],
+        fresh_tags={"m1": "t1"},
+        posters=lambda imdb_id, etag: ("changed", b"jpg", '"e1"'),
+    )
 
     assert main.run_once(False) == 0
 
+    assert main.last_result["updated"] == 1
     assert gui.PREVIEW_CACHE.get(("jellyfin", "m1", 0)) is None
     # btttr previews are keyed by the options alone: a run does not stale them
     assert gui.PREVIEW_CACHE.get(("poster", "tt1", "hash")) == (
         "image/webp",
         b"poster",
+    )
+
+
+def test_a_run_that_uploads_nothing_keeps_the_cached_jellyfin_covers(run_env):
+    """Nothing was uploaded, so no cached cover can have become stale."""
+    gui.PREVIEW_CACHE.put(("jellyfin", "m1", 0), "image/webp", b"cached-cover")
+    run_env(items=[], fresh_tags={})
+
+    assert main.run_once(False) == 0
+
+    assert main.last_result["updated"] == 0
+    assert gui.PREVIEW_CACHE.get(("jellyfin", "m1", 0)) == (
+        "image/webp",
+        b"cached-cover",
     )
 
 

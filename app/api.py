@@ -158,6 +158,20 @@ def _metrics_text(result, start_time):
     out.append(g.format(name="next_run_timestamp_seconds", value=_iso_to_ts(result.get("next_run_at"))))
     out.append(g.format(name="duration_seconds", value=result.get("duration_seconds") or 0))
     out.append(g.format(name="uptime_seconds", value=int(time.monotonic() - start_time)))
+    # ``errors`` counts items, so a run that could not start reports zero and
+    # names the reason in ``error_reason`` instead. This gauge is what an alert
+    # can fire on: 1 when the last run is healthy, 0 when it could not start.
+    out.append(
+        "# HELP betterposters_run_ok 1 when the last run has no error_reason, "
+        "0 otherwise.\n"
+        "# TYPE betterposters_run_ok gauge\n"
+    )
+    out.append(
+        g.format(
+            name="run_ok",
+            value=1 if result.get("error_reason") is None else 0,
+        )
+    )
     return "".join(out)
 
 
