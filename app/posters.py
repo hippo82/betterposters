@@ -2,8 +2,11 @@
 
 One builder for every option combination, shared by the fetcher, the preview
 proxy and any caller that needs to show the URL it would request. The shape is
-a contract: the default options must reproduce the pre-options URL byte for
-byte, so upgrading an existing installation changes no poster::
+a contract: the default options fetch the same poster - and get the same ETag -
+as the pre-options code, so upgrading an existing installation changes no
+poster. The request strings differ in one spot: the old client always sent
+``?lang=en`` and the builder omits a key left at its default; btttr.cc treats
+the two as the same image::
 
     https://btttr.cc/{segment}/imdb/poster-default/{imdb_id}.jpg[?query]
 
@@ -22,7 +25,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 BASE_URL = "https://btttr.cc"
 
@@ -106,10 +109,13 @@ def _query(opts: PosterOptions) -> list[tuple[str, str]]:
 def poster_url(imdb_id: str, opts: PosterOptions) -> str:
     """The btttr.cc poster URL for ``imdb_id`` under ``opts``.
 
-    ``imdb_id`` is interpolated into the path unescaped; callers that take it
-    from a request must validate it (the ``tt`` id shape) before this point.
+    ``imdb_id`` is percent-encoded with no safe characters, so an id carrying
+    ``?``, ``&`` or ``/`` cannot inject query keys or climb out of the path
+    segment. Callers taking it from a request should still reject a shape other
+    than the ``tt`` id form: encoding prevents injection, not a pointless fetch.
     """
-    url = f"{BASE_URL}/{_segment(opts)}/imdb/poster-default/{imdb_id}.jpg"
+    escaped = quote(imdb_id, safe="")
+    url = f"{BASE_URL}/{_segment(opts)}/imdb/poster-default/{escaped}.jpg"
     query = urlencode(_query(opts))
     return f"{url}?{query}" if query else url
 

@@ -1,7 +1,8 @@
 """Tests for app.posters: the verified btttr.cc URL scheme and options hash."""
 
 import re
-from dataclasses import replace
+from dataclasses import fields, replace
+from urllib.parse import urlparse
 
 import pytest
 
@@ -129,35 +130,37 @@ def test_query_keys_keep_the_tag_lang_rs_order(opts, query):
     assert poster_url("tt1", opts) == _LEGACY + query
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("lang", "pl"),
-        ("trend_tags", False),
-        ("quality_tags", True),
-        ("show_genre", False),
-        ("show_rating", False),
-        ("age_rating", True),
-        ("rating_source", "IM"),
-    ],
-)
-def test_options_hash_changes_for_each_single_option(field, value):
-    changed = replace(PosterOptions(), **{field: value})
+# One alternative value per option. The field-driven test below reads this map,
+# so adding a dataclass field without an entry here fails loudly instead of
+# silently escaping the hash coverage.
+_ALTERNATIVES: dict[str, object] = {
+    "lang": "pl",
+    "trend_tags": False,
+    "quality_tags": True,
+    "show_genre": False,
+    "show_rating": False,
+    "age_rating": True,
+    "rating_source": "IM",
+}
+
+
+def test_every_option_has_a_hash_sample_value():
+    assert {field.name for field in fields(PosterOptions)} == set(_ALTERNATIVES)
+
+
+@pytest.mark.parametrize("option_field", fields(PosterOptions), ids=lambda f: f.name)
+def test_options_hash_changes_for_each_single_option(option_field):
+    changed = replace(
+        PosterOptions(), **{option_field.name: _ALTERNATIVES[option_field.name]}
+    )
 
     assert options_hash(changed) != options_hash(PosterOptions())
 
 
 def test_every_single_option_variation_hashes_distinctly():
     base = PosterOptions()
-    variants = [
-        base,
-        replace(base, lang="pl"),
-        replace(base, trend_tags=False),
-        replace(base, quality_tags=True),
-        replace(base, show_genre=False),
-        replace(base, show_rating=False),
-        replace(base, age_rating=True),
-        replace(base, rating_source="IM"),
+    variants = [base] + [
+        replace(base, **{name: value}) for name, value in _ALTERNATIVES.items()
     ]
 
     assert len({options_hash(opts) for opts in variants}) == len(variants)
@@ -188,12 +191,51 @@ def test_values_outside_the_closed_sets_are_rejected(field, value, message):
         PosterOptions(**{field: value})
 
 
-def test_legacy_language_url_is_byte_for_byte_unchanged():
+def test_legacy_explicit_language_url_is_unchanged():
+    # for a non-en language the old client sent exactly this string
     assert (
         poster_url("tt1", PosterOptions(lang="pl"))
         == "https://btttr.cc/poster/imdb/poster-default/tt1.jpg?lang=pl"
     )
 
 
-def test_legacy_default_url_has_no_query():
+def test_legacy_en_default_is_the_same_image_not_the_same_string():
+    # The old client always appended ?lang=en. btttr.cc answers that and the
+    # omitted parameter with the same image and the same ETag, so the builder
+    # omits the key at its default and only the spelling of the request differs.
     assert poster_url("tt1", PosterOptions()) == _LEGACY
+    assert poster_url("tt1", PosterOptions(lang="en")) == _LEGACY
+
+
+@pytest.mark.parametrize(
+    ("imdb_id", "encoded"),
+    [
+        # a second query key would win over the builder's own keys
+        ("tt1.jpg?lang=pl&x=", "tt1.jpg%3Flang%3Dpl%26x%3D"),
+        # encoded slashes cannot climb out of the poster-default segment
+        ("tt1/../../evil", "tt1%2F..%2F..%2Fevil"),
+    ],
+)
+def test_untrusted_id_is_percent_encoded(imdb_id, encoded):
+    url = poster_url(imdb_id, PosterOptions())
+    parsed = urlparse(url)
+
+    assert url == f"https://btttr.cc/poster/imdb/poster-default/{encoded}.jpg"
+    assert parsed.netloc == "btttr.cc"
+    assert parsed.path == f"/poster/imdb/poster-default/{encoded}.jpg"
+    assert parsed.query == ""
+
+
+def test_injected_id_adds_no_query_key():
+    url = poster_url("tt1.jpg?lang=pl&x=", PosterOptions())
+
+    assert "lang=" not in url
+    assert "&" not in url
+    assert "?" not in url
+
+
+def test_normal_imdb_id_is_unchanged():
+    assert (
+        poster_url("tt0111161", PosterOptions())
+        == "https://btttr.cc/poster/imdb/poster-default/tt0111161.jpg"
+    )
