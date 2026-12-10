@@ -22,6 +22,7 @@ def test_init_db_creates_posters_table(db_path):
         "type",
         "last_error",
         "error_at",
+        "options_hash",
     ]
 
 
