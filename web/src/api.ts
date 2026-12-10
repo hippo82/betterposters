@@ -40,7 +40,7 @@ export interface RunSummary {
 
 export interface Progress {
   running: boolean;
-  phase: "checking" | "uploading" | null;
+  phase: "checking" | "uploading" | "retrying" | null;
   total: number;
   processed: number;
   started_at: string | null;

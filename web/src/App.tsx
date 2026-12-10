@@ -2,6 +2,7 @@ import { type KeyboardEvent, useRef, useState } from "react";
 import { Activity, Clapperboard, Database, ScrollText } from "lucide-react";
 import { getStatus } from "./api";
 import { usePolling } from "./hooks/usePolling";
+import { Dashboard } from "./views/Dashboard";
 
 const STATUS_POLL_MS = 15_000;
 
@@ -141,26 +142,34 @@ export function App() {
         </nav>
 
         <main className="min-h-0 overflow-auto">
-          {TABS.map((entry) => (
-            <section
-              key={entry.id}
-              id={`panel-${entry.id}`}
-              role="tabpanel"
-              aria-labelledby={`tab-${entry.id}`}
-              tabIndex={0}
-              hidden={entry.id !== active}
-              className="p-4 md:p-6"
-            >
-              <h1 className="text-[15px] font-semibold">{entry.label}</h1>
-              <p className="mt-2 max-w-[65ch] text-[13px] text-muted">
-                {entry.blurb}
-              </p>
-              <p className="mt-4 max-w-[65ch] text-[13px] text-muted">
-                This view is not built yet. The next changes replace this panel
-                with the real interface.
-              </p>
-            </section>
-          ))}
+          {TABS.map((entry) => {
+            const selected = entry.id === active;
+            return (
+              <section
+                key={entry.id}
+                id={`panel-${entry.id}`}
+                role="tabpanel"
+                aria-labelledby={`tab-${entry.id}`}
+                tabIndex={0}
+                hidden={!selected}
+                className="p-4 md:p-6"
+              >
+                <h1 className="text-[15px] font-semibold">{entry.label}</h1>
+                {selected && entry.id === "dashboard" && <Dashboard />}
+                {selected && entry.id !== "dashboard" && (
+                  <>
+                    <p className="mt-2 max-w-[65ch] text-[13px] text-muted">
+                      {entry.blurb}
+                    </p>
+                    <p className="mt-4 max-w-[65ch] text-[13px] text-muted">
+                      This view is not built yet. The next changes replace this
+                      panel with the real interface.
+                    </p>
+                  </>
+                )}
+              </section>
+            );
+          })}
         </main>
       </div>
     </div>
