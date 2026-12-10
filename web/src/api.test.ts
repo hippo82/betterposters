@@ -5,8 +5,10 @@ import {
   getLogs,
   getStatus,
   MUTATION_HEADERS,
+  patchSettings,
   retryItem,
   run,
+  testJellyfin,
 } from "./api";
 
 type FetchMock = Mock<(url: string, init?: RequestInit) => Promise<Response>>;
@@ -86,6 +88,58 @@ describe("error handling", () => {
     expect(failure).toMatchObject({
       status: 502,
       message: "request failed with status 502",
+    });
+  });
+});
+
+describe("patchSettings", () => {
+  it("PATCHes only the fields it was given, with the GUI header", async () => {
+    const mock = stubFetch(jsonResponse({ revision: 4 }));
+
+    await patchSettings({ check_workers: 4 });
+
+    const [url, init] = firstCall(mock);
+    expect(url).toBe("/api/settings");
+    expect(init?.method).toBe("PATCH");
+    expect(init?.headers).toMatchObject(MUTATION_HEADERS);
+    expect(JSON.parse(init?.body as string)).toEqual({ check_workers: 4 });
+  });
+
+  it("carries a 422's field map on the ApiError", async () => {
+    stubFetch(
+      jsonResponse({ errors: { check_workers: "must be at least 1" } }, 422),
+    );
+
+    const failure = await patchSettings({ check_workers: 0 }).catch(
+      (error: unknown) => error,
+    );
+
+    expect(failure).toBeInstanceOf(ApiError);
+    expect(failure).toMatchObject({
+      status: 422,
+      message: "must be at least 1",
+      errors: { check_workers: "must be at least 1" },
+    });
+  });
+});
+
+describe("testJellyfin", () => {
+  it("POSTs the probe body and returns the failure the server reports", async () => {
+    const mock = stubFetch(
+      jsonResponse({ ok: false, error: "401 Unauthorized" }),
+    );
+
+    await expect(testJellyfin({ url: "http://jf:8096" })).resolves.toEqual({
+      ok: false,
+      error: "401 Unauthorized",
+    });
+
+    const [url, init] = firstCall(mock);
+    expect(url).toBe("/api/settings/test-jellyfin");
+    expect(init?.method).toBe("POST");
+    expect(init?.headers).toMatchObject(MUTATION_HEADERS);
+    expect(JSON.parse(init?.body as string)).toEqual({
+      url: "http://jf:8096",
     });
   });
 });

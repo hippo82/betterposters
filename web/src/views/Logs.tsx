@@ -402,7 +402,7 @@ function LogTail({ level, autoscroll, onAutoscrollChange }: LogTailProps) {
         aria-live="off"
         tabIndex={0}
         onScroll={handleScroll}
-        className="mt-2 h-[60vh] min-h-40 overflow-y-auto rounded-panel border border-line bg-surface py-1 font-mono text-[12px] leading-[1.55]"
+        className="mt-2 h-[60vh] min-h-40 overflow-y-auto rounded-panel border border-line-subtle bg-surface py-1 font-mono text-[12px] leading-[1.55]"
       >
         {tail.lines.map((entry) => <LogLine key={entry.id} entry={entry} />)}
         {tail.lines.length === 0 && !error

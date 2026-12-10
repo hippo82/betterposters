@@ -68,7 +68,10 @@ class RunEnv:
     """Recording stand-ins for every collaborator of app.main.run_once.
 
     The attributes are read at call time, so a test can configure the
-    environment through the ``run_env`` fixture factory in one go.
+    environment through the ``run_env`` fixture factory in one go. Each stub
+    accepts the snapshot (``cfg``) or option set (``opts``) the run threads
+    through, so a test can tell a captured snapshot from the live one - the
+    recordings keep to the two values that decide the outcome.
     """
 
     def __init__(self, *, items, fresh_tags, posters, upload_ok=True, fresh_tag=None):
@@ -77,16 +80,20 @@ class RunEnv:
         self.posters = posters
         self.upload_ok = upload_ok
         self.fresh_tag = fresh_tag
+        self.cfgs = []
+        self.opts = []
         self.calls = {"fetch": [], "upload": [], "fresh_tag": []}
 
-    def fetch_poster(self, imdb_id, etag=None):
+    def fetch_poster(self, imdb_id, etag=None, opts=None):
         self.calls["fetch"].append((imdb_id, etag))
+        self.opts.append(opts)
         return self.posters(imdb_id, etag)
 
-    def upload_image(self, item_id, image_bytes):
+    def upload_image(self, item_id, image_bytes, cfg=None):
         self.calls["upload"].append((item_id, image_bytes))
+        self.cfgs.append(cfg)
         return self.upload_ok
 
-    def get_fresh_tag(self, item_id, previous_tag=None):
+    def get_fresh_tag(self, item_id, previous_tag=None, cfg=None):
         self.calls["fresh_tag"].append((item_id, previous_tag))
         return self.fresh_tag

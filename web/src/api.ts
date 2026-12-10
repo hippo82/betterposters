@@ -14,11 +14,18 @@ export const MUTATION_HEADERS: Record<string, string> = {
 /** A non-2xx answer from the GUI API, carrying the server's `error` text. */
 export class ApiError extends Error {
   readonly status: number;
+  /** Per-field messages a settings `422` carries; empty for every other answer. */
+  readonly errors: Record<string, string>;
 
-  constructor(status: number, message: string) {
+  constructor(
+    status: number,
+    message: string,
+    errors: Record<string, string> = {},
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.errors = errors;
   }
 }
 
@@ -38,6 +45,14 @@ export interface RunSummary {
   uptime_seconds: number | null;
 }
 
+/** The summary `GET /api/status` publishes for the last run. */
+export interface LastResult extends RunSummary {
+  /** Why a run that could never start did not start; `null` after a run that
+   * did its work. A run stopped this early reports zero item errors, so this
+   * field is the only place the reason survives it. */
+  error_reason: string | null;
+}
+
 export interface Progress {
   running: boolean;
   phase: "checking" | "uploading" | "retrying" | null;
@@ -48,7 +63,7 @@ export interface Progress {
 }
 
 export interface StatusResponse {
-  last_result: Partial<RunSummary>;
+  last_result: Partial<LastResult>;
   progress: Partial<Progress>;
   gui_version: string;
   uptime_seconds: number;
@@ -108,45 +123,137 @@ export interface LogsResponse {
   oldest_id: number | null;
 }
 
+/** The stored configuration as `GET /api/settings` returns it.
+ *
+ * The Jellyfin key never leaves the server: the payload carries
+ * `jellyfin_api_key_set` instead, so no component can render a secret.
+ */
 export interface Settings {
-  server_url: string;
-  run_interval_minutes: number;
+  jellyfin_url: string;
+  jellyfin_api_key_set: boolean;
   poster_lang: string;
+  poster_trend_tags: boolean;
+  poster_quality_tags: boolean;
+  poster_show_genre: boolean;
+  poster_show_rating: boolean;
+  poster_age_rating: boolean;
+  poster_rating_source: string;
   update_seasons: boolean;
   check_workers: number;
-  api_port: number | null;
-  gui_port: number | null;
-  gui_bind: string;
-  api_key: string;
-  api_token: string;
+  run_interval_minutes: number;
+  api_rate_limit: number;
+  api_global_refresh_limit: number;
+  api_status_rate_limit: number;
+  auth_fail_limit: number;
+  auth_lockout_minutes: number;
+  revision: number;
 }
+
+/** A partial update; every field the server accepts on `PATCH /api/settings`.
+ *
+ * `jellyfin_api_key` is write-only and blank means "keep the stored one".
+ */
+export type SettingsPatch =
+  & Partial<Omit<Settings, "revision" | "jellyfin_api_key_set">>
+  & { jellyfin_api_key?: string };
+
+/** What `POST /api/settings/test-jellyfin` reports either way. */
+export type JellyfinProbe =
+  | { ok: true; name: string; version: string }
+  | { ok: false; error: string };
 
 export interface RunResponse {
   status: string;
 }
 
+/** A row of the API-key list. The plaintext token never appears here.
+ *
+ * `source` is issued by this console (`"gui"`); the field is optional so a
+ * caller can build a fixture from the documented shape alone.
+ */
+export interface ApiToken {
+  id: string;
+  name: string;
+  /** First eight characters of the plaintext, for recognition only. */
+  prefix: string;
+  source?: string;
+  created_at: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+}
+
+/** The only answer that carries the plaintext, and only once. */
+export interface CreatedToken extends ApiToken {
+  token: string;
+}
+
+/** One database snapshot as `GET /api/backups` lists it. */
+export interface BackupEntry {
+  name: string;
+  size: number;
+  created_at: string;
+}
+
+/** The public API's addresses and the `curl` strings `GET /api/info` builds.
+ *
+ * `api_enabled` is false when the deployment has no `API_PORT`: the API is then
+ * not listening, and the addresses and examples below would describe a dead
+ * endpoint.
+ */
+export interface ApiInfo {
+  api_enabled: boolean;
+  public_api_url: string;
+  gui_url: string;
+  gui_version: string;
+  uptime_seconds: number;
+  curl_examples: {
+    status: string;
+    metrics: string;
+    refresh: string;
+  };
+}
+
 interface RequestOptions {
-  method?: "GET" | "POST";
+  method?: "GET" | "POST" | "PATCH" | "DELETE";
   body?: unknown;
   headers?: Record<string, string>;
   signal?: AbortSignal;
 }
 
-async function readError(response: Response): Promise<string> {
+/** The `errors` map of a `422`, keeping only the entries a form can show. */
+function fieldErrors(value: unknown): Record<string, string> {
+  const errors: Record<string, string> = {};
+  if (value === null || typeof value !== "object") return errors;
+  for (
+    const [field, message] of Object.entries(value as Record<string, unknown>)
+  ) {
+    if (typeof message === "string") errors[field] = message;
+  }
+  return errors;
+}
+
+async function readFailure(
+  response: Response,
+): Promise<{ message: string; errors: Record<string, string> }> {
   try {
     const payload: unknown = await response.json();
-    if (
-      payload !== null &&
-      typeof payload === "object" &&
-      "error" in payload &&
-      typeof (payload as { error: unknown }).error === "string"
-    ) {
-      return (payload as { error: string }).error;
+    if (payload !== null && typeof payload === "object") {
+      const record = payload as Record<string, unknown>;
+      const errors = fieldErrors(record.errors);
+      if (typeof record.error === "string") {
+        return { message: record.error, errors };
+      }
+      if (Object.keys(errors).length > 0) {
+        return { message: Object.values(errors).join("; "), errors };
+      }
     }
   } catch {
     // A non-JSON error body (proxy page, truncated response) falls back below.
   }
-  return `request failed with status ${response.status}`;
+  return {
+    message: `request failed with status ${response.status}`,
+    errors: {},
+  };
 }
 
 async function request<T>(
@@ -169,7 +276,8 @@ async function request<T>(
 
   const response = await fetch(path, init);
   if (!response.ok) {
-    throw new ApiError(response.status, await readError(response));
+    const failure = await readFailure(response);
+    throw new ApiError(response.status, failure.message, failure.errors);
   }
   const text = await response.text();
   return (text ? JSON.parse(text) : undefined) as T;
@@ -212,6 +320,33 @@ export function getSettings(signal?: AbortSignal): Promise<Settings> {
   return request<Settings>("/api/settings", { signal });
 }
 
+/** Store a partial update; a rejected value throws an `ApiError` with `422` and
+ * a per-field `errors` map. The answer is the new redacted snapshot. */
+export function patchSettings(
+  patch: SettingsPatch,
+  signal?: AbortSignal,
+): Promise<Settings> {
+  return request<Settings>("/api/settings", {
+    method: "PATCH",
+    body: patch,
+    headers: MUTATION_HEADERS,
+    signal,
+  });
+}
+
+/** Probe a Jellyfin server; an unreachable one is a `200` with `ok: false`. */
+export function testJellyfin(
+  payload: { url?: string; api_key?: string } = {},
+  signal?: AbortSignal,
+): Promise<JellyfinProbe> {
+  return request<JellyfinProbe>("/api/settings/test-jellyfin", {
+    method: "POST",
+    body: payload,
+    headers: MUTATION_HEADERS,
+    signal,
+  });
+}
+
 export function run(force = false, signal?: AbortSignal): Promise<RunResponse> {
   return request<RunResponse>("/api/run", {
     method: "POST",
@@ -230,4 +365,68 @@ export function retryItem(
     headers: MUTATION_HEADERS,
     signal,
   });
+}
+
+/** Every API key, revoked rows included so the history stays visible. */
+export function getTokens(signal?: AbortSignal): Promise<ApiToken[]> {
+  return request<ApiToken[]>("/api/tokens", { signal });
+}
+
+/** Issue a key; the answer is the only place its plaintext ever appears. */
+export function createToken(
+  name: string,
+  signal?: AbortSignal,
+): Promise<CreatedToken> {
+  return request<CreatedToken>("/api/tokens", {
+    method: "POST",
+    body: { name },
+    headers: MUTATION_HEADERS,
+    signal,
+  });
+}
+
+/** Revoke one key; `404` when the id is unknown or already revoked. */
+export function revokeToken(
+  id: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  return request<void>(`/api/tokens/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: MUTATION_HEADERS,
+    signal,
+  });
+}
+
+/** Snapshot the database now; `507` disk full, `409` same-second collision. */
+export function createBackup(signal?: AbortSignal): Promise<BackupEntry> {
+  return request<BackupEntry>("/api/backup", {
+    method: "POST",
+    headers: MUTATION_HEADERS,
+    signal,
+  });
+}
+
+export function getBackups(signal?: AbortSignal): Promise<BackupEntry[]> {
+  return request<BackupEntry[]>("/api/backups", { signal });
+}
+
+/** One snapshot as bytes; `404` when a concurrent prune already removed it. */
+export async function getBackupFile(
+  name: string,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const response = await fetch(`/api/backups/${encodeURIComponent(name)}`, {
+    headers: { Accept: "application/octet-stream" },
+    signal,
+  });
+  if (!response.ok) {
+    const failure = await readFailure(response);
+    throw new ApiError(response.status, failure.message, failure.errors);
+  }
+  return response.blob();
+}
+
+/** Public API addresses, versions and the masked `curl` examples. */
+export function getInfo(signal?: AbortSignal): Promise<ApiInfo> {
+  return request<ApiInfo>("/api/info", { signal });
 }

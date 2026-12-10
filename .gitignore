@@ -4,6 +4,9 @@ betterposters.db
 # SQLite sidecar lock a demo run leaves behind (and any other stray *.lock)
 *.lock
 data/
+# Database snapshots: the default BACKUP_DIR for a local DB, and they hold the
+# Jellyfin key stored in the settings row.
+backups/
 
 # Prototype / Maintainerr integration (work in progress, not pushed)
 overlay/

@@ -1,15 +1,23 @@
 import { type KeyboardEvent, useRef, useState } from "react";
 import {
   Clapperboard,
+  DatabaseBackup,
+  KeyRound,
   LayoutDashboard,
   LibraryBig,
   ScrollText,
+  Settings2,
+  Terminal,
 } from "lucide-react";
 import { getStatus } from "./api";
 import { usePolling } from "./hooks/usePolling";
+import { ApiInfo } from "./views/ApiInfo";
+import { Backups } from "./views/Backups";
 import { Dashboard } from "./views/Dashboard";
 import { Library } from "./views/Library";
 import { Logs } from "./views/Logs";
+import { Settings } from "./views/Settings";
+import { Tokens } from "./views/Tokens";
 
 const STATUS_POLL_MS = 15_000;
 
@@ -28,6 +36,26 @@ const TABS = [
     id: "logs",
     label: "Logs",
     icon: ScrollText,
+  },
+  {
+    id: "backups",
+    label: "Backups",
+    icon: DatabaseBackup,
+  },
+  {
+    id: "tokens",
+    label: "API keys",
+    icon: KeyRound,
+  },
+  {
+    id: "api",
+    label: "API",
+    icon: Terminal,
+  },
+  {
+    id: "settings",
+    label: "Settings",
+    icon: Settings2,
   },
 ] as const;
 
@@ -86,7 +114,7 @@ export function App() {
 
   return (
     <div className="grid h-dvh grid-rows-[auto_1fr] bg-canvas text-ink">
-      <header className="flex h-11 items-center justify-between gap-4 border-b border-line px-3">
+      <header className="flex h-11 items-center justify-between gap-4 border-b border-line-subtle px-3">
         <div className="flex items-center gap-2">
           <Clapperboard aria-hidden="true" className="size-4 text-accent" />
           <span className="text-[13px] font-semibold tracking-[-0.01em]">
@@ -105,12 +133,12 @@ export function App() {
       <div className="grid min-h-0 grid-cols-1 grid-rows-[auto_1fr] md:grid-cols-[var(--rail-width)_1fr] md:grid-rows-1">
         <nav
           aria-label="Views"
-          className="border-b border-line p-2 md:border-r md:border-b-0"
+          className="border-b border-line-subtle p-2 md:border-r md:border-b-0"
         >
           <div
             role="tablist"
             onKeyDown={onTabKeyDown}
-            className="flex gap-1 md:flex-col"
+            className="flex flex-wrap gap-1 md:flex-col"
           >
             {TABS.map((entry) => {
               const Icon = entry.icon;
@@ -160,9 +188,15 @@ export function App() {
                 className="p-4 md:p-6"
               >
                 <h1 className="text-[15px] font-semibold">{entry.label}</h1>
-                {selected && entry.id === "dashboard" && <Dashboard />}
+                {selected && entry.id === "dashboard" && (
+                  <Dashboard onOpenSettings={() => selectTab("settings")} />
+                )}
                 {selected && entry.id === "library" && <Library />}
                 {selected && entry.id === "logs" && <Logs />}
+                {selected && entry.id === "backups" && <Backups />}
+                {selected && entry.id === "tokens" && <Tokens />}
+                {selected && entry.id === "api" && <ApiInfo />}
+                {selected && entry.id === "settings" && <Settings />}
               </section>
             );
           })}

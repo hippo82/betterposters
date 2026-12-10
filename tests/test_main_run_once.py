@@ -6,13 +6,16 @@ outcome: the return code, the recordings, the SQLite rows and last_result.
 """
 
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timezone
 
 import pytest
 
-from app import btttr, config, db, jellyfin, main
+from app import btttr, config, db, jellyfin, main, posters, settings
 
-from tests.support import fetch_all
+from tests.support import FakeResponse, FakeSession, fetch_all
 
 
 def item(item_id, itype="Movie", imdb=None, name="Item"):
@@ -26,12 +29,23 @@ def item(item_id, itype="Movie", imdb=None, name="Item"):
 
 
 def seed(db_path, item_id, imdb_id, image_tag, etag):
+    """A row as a previous run left it: fetched with the configured options.
+
+    The hash is part of the row's state, and a row without one is deliberately
+    treated as "generated with other options, refresh it" - so a fixture that
+    wants the ordinary ETag path has to record the hash it was fetched with.
+    """
     # Guard the fixture wiring: db.init_db() reads config.DB_PATH, so a row must
     # land in the path this test later queries.
     assert config.DB_PATH == db_path
     conn = db.init_db()
-    db.save_poster(conn, item_id, imdb_id, image_tag, etag)
-    conn.close()
+    try:
+        options_hash = posters.options_hash(settings.load(conn).poster_options())
+        db.save_poster(
+            conn, item_id, imdb_id, image_tag, etag, options_hash=options_hash
+        )
+    finally:
+        conn.close()
 
 
 def fixed(status, data=None, etag=None):
@@ -298,7 +312,10 @@ def test_jellyfin_unreachable_returns_1_without_pruning(run_env, db_path):
     assert main.run_once(False) == 1
 
     assert fetch_all(db_path, "SELECT item_id FROM posters") == [("m9",)]
-    assert main.last_result["errors"] == 1
+    # No item failed: the run never reached one. The reason is the result's, so
+    # it outlives the run, which the console only renders while one is running.
+    assert main.last_result["errors"] == 0
+    assert main.last_result["error_reason"] == "Jellyfin library unreachable"
 
 
 def test_tag_fetch_failure_returns_1_without_pruning(run_env, db_path):
@@ -308,7 +325,8 @@ def test_tag_fetch_failure_returns_1_without_pruning(run_env, db_path):
     assert main.run_once(False) == 1
 
     assert fetch_all(db_path, "SELECT item_id FROM posters") == [("m9",)]
-    assert main.last_result["errors"] == 1
+    assert main.last_result["errors"] == 0
+    assert main.last_result["error_reason"] == "Jellyfin tag fetch failed"
 
 
 def test_prunes_rows_missing_from_library(run_env, db_path):
@@ -360,10 +378,25 @@ def test_last_result_reports_totals_and_next_run(run_env, db_path):
     assert main.last_result["updated"] == 1
     assert main.last_result["skipped"] == 1
     assert main.last_result["errors"] == 0
+    assert main.last_result["error_reason"] is None
     assert main.last_result["next_run_at"] is None
     assert isinstance(main.last_result["duration_seconds"], int)
     parsed = datetime.fromisoformat(main.last_result["last_run"])
     assert parsed.tzinfo is not None
+
+
+def test_a_successful_run_clears_the_previous_failure_reason(run_env):
+    """The status page must stop saying "unreachable" once a run gets through."""
+    run_env(items=None)
+    assert main.run_once(False) == 1
+    assert main.last_result["error_reason"] == "Jellyfin library unreachable"
+
+    run_env(items=[], fresh_tags={})
+
+    assert main.run_once(False) == 0
+
+    assert main.last_result["error_reason"] is None
+    assert main.last_result["errors"] == 0
 
 
 def test_next_run_at_is_set_in_continuous_mode(run_env):
@@ -479,7 +512,7 @@ def test_progress_is_reset_when_a_collaborator_raises(run_env, monkeypatch):
         posters=fixed("changed", b"x", '"e1"'),
     )
 
-    def explode(item_id, data):
+    def explode(item_id, data, cfg=None):
         raise RuntimeError("database is locked")
 
     monkeypatch.setattr(jellyfin, "upload_image", explode)
@@ -557,21 +590,26 @@ def test_update_item_returns_the_same_outcomes_as_run_once(
 
 
 @pytest.mark.parametrize(
-    ("force", "status", "posters", "expected_etag"),
+    ("force", "status", "posters", "expected_etag", "options_hash", "expected_hash"),
     [
-        (True, "changed", None, '"e2"'),
-        (False, "unchanged", fixed("changed", b"restored", '"e2"'), '"e1"'),
-        (False, "changed", None, '"e2"'),
+        (True, "changed", None, '"e2"', "x" * 16, "x" * 16),
+        (False, "unchanged", fixed("changed", b"restored", '"e2"'), '"e1"', None, None),
+        (False, "changed", None, '"e2"', "y" * 16, "y" * 16),
     ],
     ids=["force", "restore", "changed"],
 )
 def test_success_clears_a_previous_error(
-    run_env, db_path, force, status, posters, expected_etag
+    run_env, db_path, force, status, posters, expected_etag, options_hash, expected_hash
 ):
     """Every successful update path must clear the GUI's error state.
 
     save_poster only clears last_error/error_at when name/type are supplied,
     so all three success call sites pass them.
+
+    Each path also stores the hash of the options it fetched with. A forced
+    retry carries a different one here, because that is what a retry after an
+    option change looks like; the restore path passes none, so the row keeps the
+    hash it already had.
     """
     seed(db_path, "m1", "tt1", "old", '"e1"')
     conn = db.init_db()
@@ -594,6 +632,7 @@ def test_success_clears_a_previous_error(
             '"e2"',
             "t9",
             force=force,
+            options_hash=options_hash,
         )
     finally:
         conn.close()
@@ -605,3 +644,314 @@ def test_success_clears_a_previous_error(
     assert fetch_all(
         db_path, "SELECT last_error, error_at, image_tag, source_etag FROM posters"
     ) == [(None, None, "t9", expected_etag)]
+    stored_hash = fetch_all(db_path, "SELECT options_hash FROM posters")
+    if expected_hash is None:
+        # ``None`` means "leave the stored hash alone", not "erase it"
+        assert stored_hash == [(current_hash(),)]
+    else:
+        assert stored_hash == [(expected_hash,)]
+
+
+def test_an_unchanged_item_loses_yesterdays_error(run_env, db_path):
+    """A skip is a success the row must record, or the red state never clears.
+
+    The item errored, the next run finds the source unchanged and Jellyfin
+    showing our poster, so it uploads nothing - and without an explicit clear the
+    row would keep ``last_error`` (and the console's red row) forever.
+    """
+    seed(db_path, "m1", "tt1", "t1", "e1")
+    conn = db.init_db()
+    db.mark_error(conn, "m1", "btttr.cc source returned an error")
+    conn.close()
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [
+        ("btttr.cc source returned an error",)
+    ]
+
+    env = run_env(
+        items=[item("m1", imdb="tt1")],
+        fresh_tags={"m1": "t1"},
+        posters=fixed("unchanged"),
+    )
+
+    assert main.run_once(False) == 0
+
+    assert env.calls["upload"] == []
+    assert main.last_result["skipped"] == 1
+    assert fetch_all(db_path, "SELECT last_error, error_at FROM posters") == [
+        (None, None)
+    ]
+
+
+# --- poster options: the stored hash decides whether to refresh ------------
+
+
+def current_hash():
+    """The hash of the options the settings row holds right now."""
+    return posters.options_hash(settings.current().poster_options())
+
+
+def test_options_changed_refreshes_a_poster_the_source_would_call_unchanged(
+    run_env, db_path
+):
+    """A row generated with other options is refreshed, ETag or no ETag.
+
+    Changing e.g. Quality Tags produces a different image at btttr.cc, but the
+    row still holds the ETag of the old one. The request therefore carries no
+    ``If-None-Match``: a 304 would carry no bytes to upload, and the poster on
+    the server would stay wrong forever.
+    """
+    seed(db_path, "m1", "tt1", "t1", '"e1"')
+    conn = db.init_db()
+    conn.execute(
+        "UPDATE posters SET options_hash = ? WHERE item_id = 'm1'", ("0" * 16,)
+    )
+    conn.commit()
+    conn.close()
+    env = run_env(
+        items=[item("m1", imdb="tt1")],
+        fresh_tags={"m1": "t1"},
+        # the same ETag: the source believes nothing changed
+        posters=fixed("changed", b"new", '"e1"'),
+    )
+
+    assert main.run_once(False) == 0
+
+    assert env.calls["fetch"] == [("tt1", None)]
+    assert env.calls["upload"] == [("m1", b"new")]
+    assert fetch_all(db_path, "SELECT options_hash FROM posters") == [(current_hash(),)]
+    assert main.last_result["updated"] == 1
+
+
+def test_the_same_options_keep_the_conditional_fetch_and_skip(run_env, db_path):
+    seed(db_path, "m1", "tt1", "t1", '"e1"')
+    env = run_env(
+        items=[item("m1", imdb="tt1")],
+        fresh_tags={"m1": "t1"},
+        posters=fixed("unchanged"),
+    )
+
+    assert main.run_once(False) == 0
+
+    # the row was fetched with exactly these options, so its ETag still speaks
+    assert env.calls["fetch"] == [("tt1", '"e1"')]
+    assert env.calls["upload"] == []
+    assert main.last_result["skipped"] == 1
+    assert fetch_all(db_path, "SELECT options_hash FROM posters") == [(current_hash(),)]
+
+
+def test_a_poster_fetched_with_the_run_options_records_their_hash(run_env, db_path):
+    env = run_env(
+        items=[item("m1", imdb="tt1")],
+        fresh_tags={"m1": "t1"},
+        posters=fixed("changed", b"jpg", '"e1"'),
+    )
+
+    assert main.run_once(False) == 0
+
+    assert env.opts == [settings.current().poster_options()]
+    assert fetch_all(db_path, "SELECT options_hash FROM posters") == [(current_hash(),)]
+
+
+# --- a run keeps the snapshot it started with ------------------------------
+
+
+def test_a_save_during_a_run_does_not_change_that_run(db_path, monkeypatch):
+    """The run captured its snapshot first; the save reaches the next run."""
+    conn = db.init_db()
+    try:
+        settings.save(
+            {"jellyfin_url": "https://old.example", "jellyfin_api_key": "old-key"},
+            conn,
+        )
+    finally:
+        conn.close()
+
+    fake = FakeSession([], post_responses=[FakeResponse(204)])
+    monkeypatch.setattr(jellyfin, "SESSION", fake)
+    monkeypatch.setattr(
+        jellyfin, "get_media_items", lambda cfg=None: [item("m1", imdb="tt1")]
+    )
+    monkeypatch.setattr(
+        jellyfin, "fetch_fresh_tags", lambda ids, cfg=None: {"m1": "t1"}
+    )
+    monkeypatch.setattr(
+        jellyfin, "get_fresh_tag", lambda item_id, previous_tag=None, cfg=None: None
+    )
+    monkeypatch.setattr(config, "RUN_INTERVAL_MINUTES", 0)
+
+    # The URL the run must ask for, taken before the save below can change it.
+    run_url = posters.poster_url("tt1", settings.current().poster_options())
+    run_hash = posters.options_hash(settings.current().poster_options())
+
+    blocked = threading.Event()
+    release = threading.Event()
+    requested = []
+
+    def blocked_fetch(imdb_id, etag=None, opts=None):
+        blocked.set()
+        assert release.wait(5), "the test never released the run"
+        requested.append(posters.poster_url(imdb_id, opts))
+        return "changed", b"jpg", '"e1"'
+
+    monkeypatch.setattr(btttr, "fetch_poster", blocked_fetch)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(main.run_once, False)
+        assert blocked.wait(5), "the run never reached the source"
+        # a save lands while the run is in flight
+        settings.save(
+            {"poster_quality_tags": True, "jellyfin_url": "https://new.example"}
+        )
+        release.set()
+        assert future.result(timeout=5) == 0
+
+    # the save is live for the next run...
+    assert settings.current().poster_quality_tags is True
+    assert settings.current().jellyfin_url == "https://new.example"
+    # ...and the run in flight asked for the old poster and the old server
+    next_run_url = posters.poster_url("tt1", settings.current().poster_options())
+    assert requested == [run_url]
+    assert requested != [next_run_url]
+    assert [call["url"] for call in fake.calls] == [
+        "https://old.example/Items/m1/Images/Primary"
+    ]
+    # it stored the hash of the options it really used, so the next run refreshes
+    stored = fetch_all(db_path, "SELECT options_hash FROM posters")
+    assert stored == [(run_hash,)]
+    assert stored != [(current_hash(),)]
+
+
+# --- an unconfigured install ------------------------------------------------
+
+
+def test_run_once_without_jellyfin_configuration_reports_and_writes_nothing(
+    db_path, monkeypatch
+):
+    """A console install boots unconfigured: a run says so and leaves the DB alone."""
+    monkeypatch.setattr(config, "RUN_INTERVAL_MINUTES", 0)
+    conn = db.init_db()
+    try:
+        db.save_poster(conn, "m9", "tt9", "t9", '"e9"')
+        settings.save({"jellyfin_url": ""}, conn)
+    finally:
+        conn.close()
+    rows_before = fetch_all(db_path, "SELECT * FROM posters")
+
+    def unreachable(*args, **kwargs):
+        pytest.fail("an unconfigured run must not reach Jellyfin")
+
+    monkeypatch.setattr(jellyfin, "get_media_items", unreachable)
+    monkeypatch.setattr(jellyfin, "fetch_fresh_tags", unreachable)
+
+    assert main.run_once(False) == 1
+
+    assert main.last_result["errors"] == 0
+    assert main.last_result["error_reason"] == "Jellyfin is not configured"
+    assert main.last_result["updated"] == 0
+    assert main.last_result["skipped"] == 0
+    assert main.progress["reason"] == "Jellyfin is not configured"
+    assert main.progress["running"] is False
+    # the row is neither pruned (the library was never read) nor rewritten
+    assert fetch_all(db_path, "SELECT * FROM posters") == rows_before
+
+
+# --- the boot guard ---------------------------------------------------------
+
+
+def unconfigured():
+    return replace(settings.current(), jellyfin_url="", jellyfin_api_key="")
+
+
+def test_a_cli_start_without_credentials_exits(db_path, monkeypatch):
+    """No console to type the address into: the process has nothing to do."""
+    conn = db.init_db()
+    conn.execute(
+        "UPDATE settings SET jellyfin_url = '', jellyfin_api_key = '' WHERE id = 1"
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(config, "GUI_PORT", "")
+
+    def recording_exit(code=0):
+        raise SystemExit(code)
+
+    monkeypatch.setattr(main.sys, "exit", recording_exit)
+
+    with pytest.raises(SystemExit) as raised:
+        main.main()
+
+    assert raised.value.code == 1
+
+
+def test_a_console_start_without_credentials_warns_once_and_continues(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(config, "GUI_PORT", "8081")
+
+    with caplog.at_level(logging.WARNING):
+        assert main._check_configuration(unconfigured()) is True
+
+    warnings = [
+        record for record in caplog.records if record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert "Jellyfin is not configured" in caplog.text
+
+
+def test_a_configured_install_says_nothing(monkeypatch, caplog):
+    monkeypatch.setattr(config, "GUI_PORT", "")
+    configured = replace(
+        settings.current(),
+        jellyfin_url="https://jelly.example/jellyfin",
+        jellyfin_api_key="key",
+    )
+
+    with caplog.at_level(logging.WARNING):
+        assert main._check_configuration(configured) is True
+
+    assert caplog.records == []
+
+
+# --- the editable interval ---------------------------------------------------
+
+
+def test_a_hand_edited_zero_interval_cannot_spin_the_loop(run_env, db_path):
+    """``save()`` refuses 0, so a 0 in the row means someone bypassed it.
+
+    The sleep has to stay finite, and the published ``next_run_at`` has to be
+    the time the loop will really wake up - the two read the same clamped value.
+    """
+    run_env(items=[], fresh_tags={}, run_interval_minutes=60)
+    conn = db.init_db()
+    conn.execute("UPDATE settings SET run_interval_minutes = 0 WHERE id = 1")
+    conn.commit()
+    conn.close()
+
+    assert main.run_once(False) == 0
+
+    assert main._interval_minutes() == 1
+    next_run = datetime.fromisoformat(main.last_result["next_run_at"])
+    remaining = (next_run - datetime.now(timezone.utc)).total_seconds()
+    assert 0 < remaining <= 60
+
+
+def test_a_forced_retry_fetches_and_records_the_same_options(run_env, db_path):
+    """The retry must not read ``current()`` twice: one read feeds both calls.
+
+    Otherwise a save landing between the fetch and the row write would pair this
+    poster with the hash of an image it never requested.
+    """
+    seed(db_path, "m1", "tt1", "t1", '"e1"')
+    env = run_env(
+        items=[item("m1", imdb="tt1")],
+        fresh_tags={"m1": "t1"},
+        posters=fixed("changed", b"jpg", '"e2"'),
+    )
+
+    assert main.retry_item("m1") == {"status": "updated"}
+
+    assert env.calls["upload"] == [("m1", b"jpg")]
+    assert env.opts and env.opts[0] is not None, "the retry fetched without options"
+    assert fetch_all(db_path, "SELECT options_hash FROM posters") == [
+        (posters.options_hash(env.opts[0]),)
+    ]

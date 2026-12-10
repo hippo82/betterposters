@@ -8,32 +8,41 @@ Endpoints:
   GET  /metrics         Prometheus metrics (requires token, rate limited)
   POST /refresh         trigger an ETag-based update (requires token, rate limited)
 
-Configuration (in config.py):
-  API_PORT              HTTP port; empty string disables the API
-  API_TOKEN             token required by POST /refresh (X-API-Token / Bearer / ?token=)
-  API_RATE_LIMIT        max /refresh per minute per client
-  API_GLOBAL_REFRESH_LIMIT  max /refresh per minute globally
-  API_STATUS_RATE_LIMIT     max /status per minute per client
-  AUTH_FAIL_LIMIT           failed token attempts before lockout
-  AUTH_LOCKOUT_MINUTES      lockout window for failed attempts
+Configuration:
+  API_PORT              environment; empty string disables the API
+  API_TOKEN             legacy token, used only when the store has no tokens
 
-The token can be supplied via the X-API-Token header, Authorization: Bearer,
-or the ?token= query parameter. Note: a token in the URL ends up in access
-logs, so prefer the header for public deployments.
+The rate limits and the lockout policy are settings (the ``settings`` row),
+seeded from ``API_RATE_LIMIT``, ``API_GLOBAL_REFRESH_LIMIT``,
+``API_STATUS_RATE_LIMIT``, ``AUTH_FAIL_LIMIT`` and ``AUTH_LOCKOUT_MINUTES`` on
+first boot. The routes read the live snapshot, so a save from the GUI applies to
+the next request; ``config`` is only the seed.
+
+Authentication is a token from the store (app/tokens.py), injected as
+``ApiDeps.verify_token`` by main.py. Without that injection - or while the store
+holds no token at all - the legacy ``config.API_TOKEN`` applies, which is what
+keeps a deployment that predates the store working unchanged. A token can be
+supplied via the X-API-Token header, Authorization: Bearer, or the ?token= query
+parameter. Note: a token in the URL ends up in access logs, so prefer the header
+for public deployments.
 """
 
 import hmac
 import http.server
 import json
+import logging
 import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from datetime import datetime
 from urllib.parse import parse_qs
 
-from . import config, db
+from . import config, db, settings
 from .net import is_loopback
+
+logger = logging.getLogger(__name__)
 
 # The access log writes to the stderr captured at import, not to the current
 # ``sys.stderr``: when the GUI is enabled, ``logbuf.install()`` replaces
@@ -47,7 +56,13 @@ class ApiDeps:
     """Dependencies injected by main.py (avoids circular imports)."""
 
     def __init__(
-        self, run_once, sync_lock, last_result, start_time, result_snapshot=None
+        self,
+        run_once,
+        sync_lock,
+        last_result,
+        start_time,
+        result_snapshot=None,
+        verify_token: Callable[[str], bool] | None = None,
     ):
         self.run_once = run_once
         self.sync_lock = sync_lock
@@ -59,6 +74,10 @@ class ApiDeps:
         # The route-facing reader: one consistent copy per request.
         self.result_snapshot = result_snapshot or (lambda: dict(self.last_result))
         self.start_time = start_time
+        # The authority on tokens is the store, which owns hashing, revocation
+        # and the env fallback. None means "no store wired": the legacy
+        # comparison in ``_token_ok`` then applies on its own.
+        self.verify_token = verify_token
 
 
 _rate_lock = threading.Lock()
@@ -90,16 +109,21 @@ def _rate_limited(key, store, limit, window=60.0):
         return False
 
 
-def _register_auth_failure(key):
-    """Record a failed token attempt; returns True once the lockout kicks in."""
+def _register_auth_failure(key, cfg=None):
+    """Record a failed token attempt; returns True once the lockout kicks in.
+
+    ``cfg`` is the snapshot the calling gate already read, so the lockout window
+    and the failure limit always come from one configuration.
+    """
+    cfg = settings.current() if cfg is None else cfg
     now = time.monotonic()
-    window = config.AUTH_LOCKOUT_MINUTES * 60.0
+    window = cfg.auth_lockout_minutes * 60.0
     with _rate_lock:
         dq = _auth_failures.setdefault(key, deque())
         while dq and now - dq[0] > window:
             dq.popleft()
         dq.append(now)
-        return len(dq) >= config.AUTH_FAIL_LIMIT
+        return len(dq) >= cfg.auth_fail_limit
 
 
 def _clear_auth_failures(key):
@@ -134,6 +158,20 @@ def _metrics_text(result, start_time):
     out.append(g.format(name="next_run_timestamp_seconds", value=_iso_to_ts(result.get("next_run_at"))))
     out.append(g.format(name="duration_seconds", value=result.get("duration_seconds") or 0))
     out.append(g.format(name="uptime_seconds", value=int(time.monotonic() - start_time)))
+    # ``errors`` counts items, so a run that could not start reports zero and
+    # names the reason in ``error_reason`` instead. This gauge is what an alert
+    # can fire on: 1 when the last run is healthy, 0 when it could not start.
+    out.append(
+        "# HELP betterposters_run_ok 1 when the last run has no error_reason, "
+        "0 otherwise.\n"
+        "# TYPE betterposters_run_ok gauge\n"
+    )
+    out.append(
+        g.format(
+            name="run_ok",
+            value=1 if result.get("error_reason") is None else 0,
+        )
+    )
     return "".join(out)
 
 
@@ -202,7 +240,16 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
             token = auth[7:].strip()
         if not token and "?" in self.path:
             token = (parse_qs(self.path.split("?", 1)[1]).get("token") or [""])[0]
-        if not config.API_TOKEN or not token:
+        if not token:
+            return False
+        verifier = self.deps.verify_token
+        if verifier is not None:
+            try:
+                return bool(verifier(token))
+            except Exception:  # noqa: BLE001 - an auth dependency fails closed
+                logger.exception("API token verifier raised; denying the request")
+                return False
+        if not config.API_TOKEN:
             return False
         # constant-time comparison to avoid timing attacks
         return hmac.compare_digest(token, config.API_TOKEN)
@@ -210,16 +257,19 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
     def _auth_gate(self):
         """Authenticate + failed-attempt lockout. Returns True when authorized."""
         key = self._client_key()
-        if not config.API_TOKEN:
+        # With a verifier wired the store is a source of tokens even when it is
+        # empty, so a missing source is only the pre-store case.
+        if self.deps.verify_token is None and not config.API_TOKEN:
             self._send(503, {"error": "API token not configured"})
             return False
+        cfg = settings.current()
         if self._token_ok():
             _clear_auth_failures(key)
             return True
-        if _register_auth_failure(key):
+        if _register_auth_failure(key, cfg):
             self._send(
                 403, {"error": "too many failed attempts"},
-                retry_after=config.AUTH_LOCKOUT_MINUTES * 60,
+                retry_after=cfg.auth_lockout_minutes * 60,
             )
         else:
             self._send(401, {"error": "unauthorized"})
@@ -237,7 +287,8 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
     def _handle_status(self):
         if not self._auth_gate():
             return
-        if _rate_limited(self._client_key(), _status_hits, config.API_STATUS_RATE_LIMIT):
+        limit = settings.current().api_status_rate_limit
+        if _rate_limited(self._client_key(), _status_hits, limit):
             self._send(429, {"error": "rate limit exceeded"}, retry_after=60)
             return
         self._send(200, self.deps.result_snapshot())
@@ -245,7 +296,8 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
     def _handle_metrics(self):
         if not self._auth_gate():
             return
-        if _rate_limited(self._client_key(), _status_hits, config.API_STATUS_RATE_LIMIT):
+        limit = settings.current().api_status_rate_limit
+        if _rate_limited(self._client_key(), _status_hits, limit):
             self._send(429, {"error": "rate limit exceeded"}, retry_after=60)
             return
         self._send_text(
@@ -281,10 +333,11 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
     def _handle_refresh(self):
         if not self._auth_gate():
             return
-        if _rate_limited(self._client_key(), _refresh_hits, config.API_RATE_LIMIT):
+        cfg = settings.current()
+        if _rate_limited(self._client_key(), _refresh_hits, cfg.api_rate_limit):
             self._send(429, {"error": "rate limit exceeded"}, retry_after=60)
             return
-        if _rate_limited("__global__", _refresh_global, config.API_GLOBAL_REFRESH_LIMIT):
+        if _rate_limited("__global__", _refresh_global, cfg.api_global_refresh_limit):
             self._send(429, {"error": "global rate limit exceeded"}, retry_after=60)
             return
         if not self.deps.sync_lock.acquire(blocking=False):

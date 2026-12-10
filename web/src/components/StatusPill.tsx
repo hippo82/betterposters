@@ -1,13 +1,15 @@
 import { ChevronDown } from "lucide-react";
 
-/** The three states a poster row can be in. */
-export type ItemState = "ok" | "error" | "pending";
+/** The states a poster row can be in. `no-imdb` is the dead end: without an
+ * IMDb id there is no source to fetch from, so nothing can ever move it. */
+export type ItemState = "ok" | "error" | "pending" | "no-imdb";
 
 const STYLES: Record<ItemState, { label: string; text: string; dot: string }> =
   {
     ok: { label: "OK", text: "text-ok", dot: "bg-ok" },
     error: { label: "Error", text: "text-danger", dot: "bg-danger" },
     pending: { label: "Pending", text: "text-muted", dot: "bg-muted" },
+    "no-imdb": { label: "no IMDb id", text: "text-muted", dot: "bg-muted" },
   };
 
 interface StatusPillProps {
@@ -24,7 +26,9 @@ interface StatusPillProps {
  * One row's poster state. The label is always text, so the colour is an
  * accent rather than the signal. With an error the pill is a button that
  * expands the full message; its accessible name carries that message too, so
- * the reason is reachable without expanding or hovering.
+ * the reason is reachable without expanding or hovering. That button is a
+ * control, so its boundary uses the 3:1 `--border` token; the decorative
+ * `--border-subtle` stays on the states that are not interactive.
  */
 export function StatusPill({
   state,
@@ -54,11 +58,11 @@ export function StatusPill({
         : null}
     </>
   );
-  const className =
-    `inline-flex min-h-[24px] items-center gap-1.5 rounded-full border border-line bg-surface px-2 text-[11px] ${style.text}`;
+  const shape =
+    `inline-flex min-h-[24px] items-center gap-1.5 rounded-full border bg-surface px-2 text-[11px] ${style.text}`;
 
   if (!showsError) {
-    return <span className={className}>{content}</span>;
+    return <span className={`${shape} border-line-subtle`}>{content}</span>;
   }
   return (
     <button
@@ -69,7 +73,7 @@ export function StatusPill({
       aria-label={`${style.label}: ${error}. ${
         expanded ? "Hide" : "Show"
       } the error message`}
-      className={`${className} hover:border-accent`}
+      className={`${shape} border-line hover:border-accent`}
     >
       {content}
     </button>

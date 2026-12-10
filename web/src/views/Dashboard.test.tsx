@@ -43,18 +43,24 @@ const FULL_STATUS: StatusResponse = {
 };
 
 const SETTINGS: Settings = {
-  server_url: "http://jellyfin.local:8096",
-  run_interval_minutes: 15,
+  jellyfin_url: "http://jellyfin.local:8096",
+  jellyfin_api_key_set: true,
   poster_lang: "en",
+  poster_trend_tags: true,
+  poster_quality_tags: false,
+  poster_show_genre: true,
+  poster_show_rating: true,
+  poster_age_rating: false,
+  poster_rating_source: "avg",
   update_seasons: true,
+  run_interval_minutes: 15,
   check_workers: 8,
-  api_port: 8080,
-  gui_port: 8081,
-  gui_bind: "0.0.0.0",
-  // Deliberately not the masked value the server sends: a panel that
-  // rendered whatever arrived would still show "***" in that case.
-  api_key: "secret-key",
-  api_token: "secret-token",
+  api_rate_limit: 5,
+  api_global_refresh_limit: 20,
+  api_status_rate_limit: 30,
+  auth_fail_limit: 5,
+  auth_lockout_minutes: 10,
+  revision: 3,
 };
 
 function runningStatus(): StatusResponse {
@@ -71,13 +77,13 @@ function runningStatus(): StatusResponse {
   };
 }
 
-function renderDashboard() {
+function renderDashboard(onOpenSettings: () => void = vi.fn()) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: Infinity } },
   });
   return render(
     <QueryClientProvider client={client}>
-      <Dashboard />
+      <Dashboard onOpenSettings={onOpenSettings} />
     </QueryClientProvider>,
   );
 }
@@ -218,19 +224,16 @@ describe("Dashboard", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("renders the read-only settings, masks the secrets and names the restart", async () => {
+  it("renders the read-only settings summary and points at the Settings tab", async () => {
     renderDashboard();
 
     expect(
       await screen.findByText("http://jellyfin.local:8096"),
     ).toBeVisible();
+    expect(screen.getByText("Configured")).toBeVisible();
     expect(screen.getByText("Yes")).toBeVisible();
-    expect(screen.getAllByText("***")).toHaveLength(2);
-    // A regex, not the exact text: a row rendering "key secret-key" would still
-    // contain the secret even though no text node equals it.
-    expect(screen.queryByText(/secret-key/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/secret-token/)).not.toBeInTheDocument();
-    expect(screen.getByText(/container restart/i)).toBeVisible();
+    expect(screen.getByText(/editable in the settings tab/i)).toBeVisible();
+    expect(screen.queryByText(/restart/i)).not.toBeInTheDocument();
   });
 
   it("names a run started through the API instead of title-casing the token", async () => {
@@ -386,5 +389,61 @@ describe("Dashboard", () => {
     expect(await screen.findByTestId("last-run-summary")).toHaveTextContent(
       "No run yet.",
     );
+  });
+
+  it("explains a run that never started and links to Settings", async () => {
+    const user = userEvent.setup();
+    const openSettings = vi.fn();
+    useStatus({
+      last_result: {
+        updated: 0,
+        skipped: 0,
+        errors: 0,
+        error_reason: "Jellyfin is not configured",
+        last_run: "2026-12-10T09:30:00+00:00",
+      },
+      progress: {},
+      gui_version: "dev",
+      uptime_seconds: 1,
+    });
+    renderDashboard(openSettings);
+
+    const line = await screen.findByTestId("last-run-error");
+    expect(line).toHaveTextContent(
+      "The last run could not start — Jellyfin is not configured. Open Settings to connect it.",
+    );
+    expect(screen.queryByTestId("last-run-summary")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Open Settings" }));
+    expect(openSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("names an unreachable library instead of reporting a no-op run", async () => {
+    useStatus({
+      last_result: {
+        updated: 0,
+        skipped: 0,
+        errors: 0,
+        error_reason: "Jellyfin library unreachable",
+        last_run: "2026-12-10T09:30:00+00:00",
+      },
+      progress: {},
+      gui_version: "dev",
+      uptime_seconds: 1,
+    });
+    renderDashboard();
+
+    const line = await screen.findByTestId("last-run-error");
+    expect(line).toHaveTextContent(
+      "The last run could not start — Jellyfin library unreachable.",
+    );
+    expect(screen.queryByTestId("last-run-summary")).not.toBeInTheDocument();
+  });
+
+  it("keeps the count-derived sentence when the last run did its work", async () => {
+    renderDashboard();
+
+    expect(await screen.findByTestId("last-run-summary")).toBeVisible();
+    expect(screen.queryByTestId("last-run-error")).not.toBeInTheDocument();
   });
 });

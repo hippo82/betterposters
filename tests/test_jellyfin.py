@@ -1,11 +1,12 @@
 """Tests for app.jellyfin: library fetch, tag polling and image upload."""
 
 import base64
+from dataclasses import replace
 
 import pytest
 import requests
 
-from app import config, jellyfin
+from app import config, jellyfin, settings
 
 from tests.support import FakeResponse, FakeSession
 
@@ -15,6 +16,11 @@ def fake(monkeypatch):
     session = FakeSession([])
     monkeypatch.setattr(jellyfin, "SESSION", session)
     return session
+
+
+def cfg(**changes):
+    """A snapshot like the live one, with single fields overridden."""
+    return replace(settings.current(), **changes)
 
 
 def item(
@@ -48,22 +54,37 @@ def _fail_first_get(fake, monkeypatch):
 # --- get_media_items -----------------------------------------------------
 
 
-def test_include_types_include_season_when_enabled(fake, monkeypatch):
-    monkeypatch.setattr(config, "UPDATE_SEASONS", True)
+def test_include_types_include_season_when_enabled(fake):
     fake.queue(FakeResponse(200, json_data={"Items": []}))
 
-    jellyfin.get_media_items()
+    jellyfin.get_media_items(cfg(update_seasons=True))
 
     assert fake.calls[0]["params"]["IncludeItemTypes"] == "Movie,Series,Season"
 
 
-def test_include_types_exclude_season_when_disabled(fake, monkeypatch):
-    monkeypatch.setattr(config, "UPDATE_SEASONS", False)
+def test_include_types_exclude_season_when_disabled(fake):
     fake.queue(FakeResponse(200, json_data={"Items": []}))
 
-    jellyfin.get_media_items()
+    jellyfin.get_media_items(cfg(update_seasons=False))
 
     assert fake.calls[0]["params"]["IncludeItemTypes"] == "Movie,Series"
+
+
+def test_the_snapshot_decides_the_address_and_the_key(fake):
+    """No environment value is consulted: the run's snapshot is the contract."""
+    fake.queue(FakeResponse(200, json_data={"Items": []}))
+
+    jellyfin.get_media_items(
+        cfg(
+            jellyfin_url="https://other.example/jellyfin",
+            jellyfin_api_key="key-from-the-snapshot",
+        )
+    )
+
+    assert fake.calls[0]["url"] == "https://other.example/jellyfin/Items"
+    assert fake.calls[0]["headers"]["Authorization"] == (
+        'MediaBrowser Token="key-from-the-snapshot"'
+    )
 
 
 def test_returns_none_on_http_error(fake):
@@ -81,8 +102,7 @@ def test_returns_none_on_network_error(fake, monkeypatch):
     assert jellyfin.get_media_items() is None
 
 
-def test_season_inherits_series_imdb(fake, monkeypatch):
-    monkeypatch.setattr(config, "UPDATE_SEASONS", True)
+def test_season_inherits_series_imdb(fake):
     fake.queue(
         FakeResponse(
             200,
@@ -97,7 +117,7 @@ def test_season_inherits_series_imdb(fake, monkeypatch):
         )
     )
 
-    items = jellyfin.get_media_items()
+    items = jellyfin.get_media_items(cfg(update_seasons=True))
 
     # the season of the series with an IMDb id inherits it...
     assert items[1]["ProviderIds"]["Imdb"] == "tt9"
@@ -106,8 +126,7 @@ def test_season_inherits_series_imdb(fake, monkeypatch):
     assert items[3]["ProviderIds"] == {}
 
 
-def test_season_without_index_number_is_left_alone(fake, monkeypatch):
-    monkeypatch.setattr(config, "UPDATE_SEASONS", True)
+def test_season_without_index_number_is_left_alone(fake):
     fake.queue(
         FakeResponse(
             200,
@@ -120,13 +139,12 @@ def test_season_without_index_number_is_left_alone(fake, monkeypatch):
         )
     )
 
-    items = jellyfin.get_media_items()
+    items = jellyfin.get_media_items(cfg(update_seasons=True))
 
     assert items[1]["ProviderIds"] == {}
 
 
-def test_season_with_series_lacking_imdb_is_left_alone(fake, monkeypatch):
-    monkeypatch.setattr(config, "UPDATE_SEASONS", True)
+def test_season_with_series_lacking_imdb_is_left_alone(fake):
     fake.queue(
         FakeResponse(
             200,
@@ -139,13 +157,12 @@ def test_season_with_series_lacking_imdb_is_left_alone(fake, monkeypatch):
         )
     )
 
-    items = jellyfin.get_media_items()
+    items = jellyfin.get_media_items(cfg(update_seasons=True))
 
     assert items[1]["ProviderIds"] == {}
 
 
-def test_season_with_empty_imdb_string_is_left_alone(fake, monkeypatch):
-    monkeypatch.setattr(config, "UPDATE_SEASONS", True)
+def test_season_with_empty_imdb_string_is_left_alone(fake):
     series = item("s1", itype="Series")
     series["ProviderIds"] = {"Imdb": ""}
     fake.queue(
@@ -160,7 +177,7 @@ def test_season_with_empty_imdb_string_is_left_alone(fake, monkeypatch):
         )
     )
 
-    items = jellyfin.get_media_items()
+    items = jellyfin.get_media_items(cfg(update_seasons=True))
 
     assert items[1]["ProviderIds"] == {}
 

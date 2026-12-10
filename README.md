@@ -13,9 +13,9 @@ SQLite database (`betterposters.db`) and only updates:
 3. **items whose poster was changed by Jellyfin itself** (detected via the
    `ImageTags.Primary` hash, which changes whenever the image changes).
 
-Season posters are refreshed with their series poster as well (controlled by
-`UPDATE_SEASONS`, default `true`), because Jellyfin's home screen shows the
-season cover for series (e.g. in the "Recently Added" section).
+Season posters are refreshed with their series poster as well (the
+`UPDATE_SEASONS` setting, default `true`), because Jellyfin's home screen shows
+the season cover for series (e.g. in the "Recently Added" section).
 
 ## Ready-made image (public)
 
@@ -39,6 +39,11 @@ API_KEY=your-api-key
 RUN_INTERVAL_MINUTES=60   # how often to run (0 = run once and exit)
 POSTER_LANG=en            # poster language for btttr.cc (default: en)
 ```
+
+These lines only **seed** the configuration: they are read once, on the first
+boot of a new database, and are then edited in the console's Settings tab (see
+[Configuration in the console](#configuration-in-the-console)). Leave out
+`SERVER_URL`/`API_KEY` if you would rather connect Jellyfin from the browser.
 
 ### 2. Run (NAS / server)
 
@@ -74,6 +79,58 @@ python main.py --force    # update everything, ignoring the database
 
 Requires Python 3.13+ and `uv` (or `pip install requests python-dotenv`).
 
+## Configuration in the console
+
+The runtime configuration lives in the database and is edited in the console;
+`env` only bootstraps it. A save applies immediately — to the next run, never to
+a run already in flight (a run keeps the settings it started with).
+
+**Editable, no restart:**
+
+- the Jellyfin URL and API key, validated with "Test connection" before saving;
+- the poster options: Trend Tags, Quality Tags, Genre, Rating, rating Source,
+  Age Rating and language, with a live preview of the result;
+- the API and auth limits (`API_RATE_LIMIT`, `API_GLOBAL_REFRESH_LIMIT`,
+  `API_STATUS_RATE_LIMIT`, `AUTH_FAIL_LIMIT`, `AUTH_LOCKOUT_MINUTES`);
+- `UPDATE_SEASONS` and `CHECK_WORKERS` — the next run picks them up;
+- `RUN_INTERVAL_MINUTES` (≥ 1) — the next cycle picks it up;
+- the API tokens: create (the plaintext is shown once), list, revoke.
+
+**Still `env`, still needs a restart** — a container cannot rebind its own port
+or move its own volume from a web form. Restarting runs one cycle immediately and
+then waits for `RUN_INTERVAL_MINUTES` again, so a restart is not a wasted cycle:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DB_PATH` | `/app/data/betterposters.db` | database location |
+| `API_PORT` | unset (API off) | public API port |
+| `GUI_PORT`, `GUI_BIND` | `8081`, `127.0.0.1` | console port and interface |
+| `GUI_DIST` | `gui_dist/` | built SPA directory |
+| `PUID`, `PGID` | `1000`, `1000` | container user |
+| `LOG_LEVEL`, `LOG_FILE` | `INFO`, stdout only | logging |
+| `BACKUP_DIR` | `backups/` next to the database (`/app/data/backups` in the image) | where manual backups are written |
+| `PUBLIC_API_URL` | unset — derived from the request `Host` | the URL the API is reachable at; used by `/api/info` and the `curl` examples it prints |
+| `RUN_INTERVAL_MINUTES=0` | — | one-shot mode: it changes the process lifetime, so it is never a setting |
+
+**Seed values.** `SERVER_URL`, `API_KEY`, `POSTER_LANG`, `UPDATE_SEASONS`,
+`CHECK_WORKERS`, `RUN_INTERVAL_MINUTES` and the five API/auth limits are read
+**only** while the settings row is empty, i.e. on the first boot of a new
+database. After that the row is authoritative and the `env` value is ignored:
+change it in the console. Seeding is lenient — an unknown `POSTER_LANG` or a
+limit below its floor falls back to the default with a warning in the log
+instead of refusing to boot. `API_TOKEN` is imported once as a revocable token
+named `env-import` and is never read again, so rotating it is create-then-revoke
+in the console.
+
+**Secrets, and what a backup contains.** The settings row holds the Jellyfin API
+key and the token table holds the API tokens as `sha256` hashes only; the
+database file is set to mode `0600` at startup. **A backup contains the Jellyfin
+key and the token hashes**, so a downloaded snapshot is a credential: keep it
+private and delete it when it is no longer needed. To rotate the Jellyfin key,
+paste the new one in the Settings form and save — the next run uses it. The form
+shows whether a key is stored and leaves it untouched when the field is blank,
+so a save never wipes it by accident.
+
 ## REST API
 
 In continuous mode (`RUN_INTERVAL_MINUTES > 0`) the container exposes a small
@@ -93,13 +150,18 @@ Authentication: send the token as `X-API-Token: <token>` or
 `/refresh?token=<token>`. Note that a token in the URL ends up in access
 logs (nginx/Cloudflare), so prefer the header for public deployments.
 
+Tokens are issued in the console's **Tokens** tab and may be revoked there at
+any time; `API_TOKEN` from `env` is imported once, as the token named
+`env-import`, and is not read again.
+
 `POST /refresh` runs the same ETag-based update as the scheduled runs (it does
 **not** force-upload every poster; use `--force` on the CLI for that). It is
 limited to `API_RATE_LIMIT` requests per minute per client (default `5`), with
 an additional global cap `API_GLOBAL_REFRESH_LIMIT` (default `20`/min).
-`GET /status` is limited to `API_STATUS_RATE_LIMIT` (default `30`/min). When a
-run is already in progress it returns `202 {"status": "already running"}`
-instead of starting a second run.
+`GET /status` is limited to `API_STATUS_RATE_LIMIT` (default `30`/min). All
+three limits are settings, editable in the console. When a run is already in
+progress it returns `202 {"status": "already running"}` instead of starting a
+second run.
 
 Security hardening:
 
@@ -120,7 +182,7 @@ Operational notes:
   status). The console (container) log is always used; set `LOG_FILE` to also
   append to a file and `LOG_LEVEL` to change verbosity (default `INFO`).
 - **Parallel checks:** btttr.cc ETags are checked with `CHECK_WORKERS` threads
-  (default `10`), so a full library check is fast.
+  (a setting, default `10`), so a full library check is fast.
 - **Pruning:** DB rows for items that are no longer in the Jellyfin library
   are removed automatically at the end of each run.
 - **Graceful shutdown:** `SIGTERM`/`SIGINT` stops the run between items, closes
@@ -130,7 +192,7 @@ Operational notes:
 - `/status` and `/metrics` report the last run split by movie/series, the next
   scheduled run time and the run duration.
 
-Generating a strong `API_TOKEN` (any of these):
+Generating a strong API token (any of these):
 
 ```bash
 openssl rand -hex 32
@@ -139,9 +201,11 @@ python3 -c "import secrets; print(secrets.token_urlsafe(48))"
 head -c 64 /dev/urandom | base64
 ```
 
-Put the generated value in `.env` (`API_TOKEN=...`) or in the
-`docker-compose.inline.yml` `API_TOKEN` field. Tokens are compared with
-`hmac.compare_digest` (timing-safe).
+Paste it into the console's **Tokens** tab — the way to add and rotate tokens —
+or set `API_TOKEN=...` in `.env` / the `docker-compose.inline.yml` field for the
+very first token, which is imported once as `env-import`. Either way it is
+stored as `sha256(token)` and compared with `hmac.compare_digest` (timing-safe);
+the plaintext is shown only once.
 
 Example:
 
@@ -154,16 +218,24 @@ Cloudflare; `/health` stays loopback-only for the Docker healthcheck.
 
 ## Web GUI
 
-A local console served by the same process, on its own port, for looking at
-what the container is doing:
+A local console served by the same process, on its own port, for looking at —
+and configuring — what the container is doing:
 
 - **Status** — the last run (counts by movie/series, duration, start time, next
   scheduled run) and live progress while a run is in flight.
 - **Library** — the poster state table (name, type, IMDb id, last update,
-  state) with search and filters, and a per-row **Retry** button that
-  force-refreshes one item; a failed row expands to show its last error.
+  state) with search and filters, a cover thumbnail from Jellyfin, and a
+  per-row **Retry** button that force-refreshes one item; a failed row expands
+  to show its last error.
 - **Logs** — a tail of the process log with a level filter.
-- **Settings** — the effective configuration, **read-only** (secrets redacted).
+- **Settings** — the configuration form: Jellyfin URL and key ("Test connection"
+  before saving), poster options with a live preview, the API/auth limits, the
+  interval, seasons and workers. Per-field errors; a stored secret shows as
+  "configured" and is never echoed back.
+- **Tokens** — API keys: create (the plaintext is shown once), list with their
+  prefix and last use, revoke.
+- **Backups** — take a database snapshot, list the newest five, download one.
+- **API** — the API and console URLs plus copy-paste `curl` examples.
 
 The GUI listens on `GUI_PORT`; the compose files already set it to `8081`:
 
@@ -185,7 +257,10 @@ Open <http://127.0.0.1:8081>. **The GUI has no authentication**, so the compose
 files publish it on host loopback only — `127.0.0.1:8081:8081`, not
 `8081:8081`. Do not change that mapping to a public interface or route it
 through a reverse proxy; put the API behind one instead if you need remote
-access. `GUI_BIND` defaults to `127.0.0.1` outside Docker; the container sets it
+access. Whoever can reach the console holds the Jellyfin key: it can issue API
+tokens, use the stored key to talk to your Jellyfin, and hand out the whole
+database as a download, so treat access to it as access to those credentials.
+`GUI_BIND` defaults to `127.0.0.1` outside Docker; the container sets it
 to `0.0.0.0` so the port mapping can reach it, and `GUI_ALLOWED_HOSTS` (default
 `localhost,127.0.0.1,[::1]`) rejects requests whose `Host` is not in that list.
 

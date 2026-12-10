@@ -19,7 +19,7 @@ export function StatCard({ label, total, movies, series }: StatCardProps) {
     <div
       role="group"
       aria-label={label}
-      className="rounded-panel border border-line bg-surface p-3"
+      className="rounded-panel border border-line-subtle bg-surface p-3"
     >
       <p className="text-[12px] text-muted">{label}</p>
       <p

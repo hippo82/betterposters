@@ -1,4 +1,11 @@
-"""Jellyfin API client."""
+"""Jellyfin API client.
+
+Every call takes the configuration snapshot it should use. A scheduled run
+captures one and threads it through, so a save that lands mid-run cannot change
+the address or the key a run is talking to; a one-off call passes nothing and
+the live snapshot is read instead. ``cfg=None`` therefore means "the current
+settings", never "the environment".
+"""
 
 import base64
 import logging
@@ -6,33 +13,43 @@ import time
 
 import requests
 
-from . import config
+from . import config, settings
+from .settings import Settings
 
 SESSION = requests.Session()
 
 logger = logging.getLogger(__name__)
 
 
-def _headers():
-    return {"Authorization": f'MediaBrowser Token="{config.API_KEY}"', "accept": "application/json"}
+def _cfg(cfg: Settings | None) -> Settings:
+    """The snapshot to use: the caller's, else the live one."""
+    return settings.current() if cfg is None else cfg
 
 
-def get_media_items():
+def _headers(cfg: Settings) -> dict[str, str]:
+    return {
+        "Authorization": f'MediaBrowser Token="{cfg.jellyfin_api_key}"',
+        "accept": "application/json",
+    }
+
+
+def get_media_items(cfg: Settings | None = None):
     """Returns the library items, or None when Jellyfin is unreachable/errors.
 
-    When UPDATE_SEASONS is enabled, Season items are included as well and are
-    given the IMDb id of their parent series so they receive the same
-    btttr.cc poster (the home screen shows the season poster for series).
+    When the snapshot's ``update_seasons`` is enabled, Season items are included
+    as well and are given the IMDb id of their parent series so they receive the
+    same btttr.cc poster (the home screen shows the season poster for series).
     """
-    include = "Movie,Series,Season" if config.UPDATE_SEASONS else "Movie,Series"
-    url = f"{config.SERVER_URL}/Items"
+    cfg = _cfg(cfg)
+    include = "Movie,Series,Season" if cfg.update_seasons else "Movie,Series"
+    url = f"{cfg.jellyfin_url}/Items"
     params = {
         "IncludeItemTypes": include,
         "Fields": "ProviderIds",
         "Recursive": "true",
     }
     try:
-        response = SESSION.get(url, headers=_headers(), params=params, timeout=30)
+        response = SESSION.get(url, headers=_headers(cfg), params=params, timeout=30)
     except requests.exceptions.RequestException as e:
         print(f"Error fetching library from Jellyfin: {e}")
         return None
@@ -40,7 +57,7 @@ def get_media_items():
         print(f"Error fetching library from Jellyfin: {response.status_code}")
         return None
     items = response.json().get("Items", [])
-    if config.UPDATE_SEASONS:
+    if cfg.update_seasons:
         _attach_series_imdb(items)
     return items
 
@@ -66,19 +83,20 @@ def _attach_series_imdb(items):
         item["ProviderIds"]["Imdb"] = imdb
 
 
-def fetch_fresh_tags(item_ids):
+def fetch_fresh_tags(item_ids, cfg: Settings | None = None):
     """Fetch current ImageTags.Primary for a list of ids (batched in chunks).
 
     Returns None when no tags could be fetched at all (Jellyfin unreachable).
     """
+    cfg = _cfg(cfg)
     result = {}
     for i in range(0, len(item_ids), config.IDS_CHUNK):
-        chunk = item_ids[i:i + config.IDS_CHUNK]
+        chunk = item_ids[i : i + config.IDS_CHUNK]
         try:
             response = SESSION.get(
-                f"{config.SERVER_URL}/Items",
+                f"{cfg.jellyfin_url}/Items",
                 params={"Ids": ",".join(chunk)},
-                headers=_headers(),
+                headers=_headers(cfg),
                 timeout=30,
             )
         except requests.exceptions.RequestException:
@@ -91,14 +109,15 @@ def fetch_fresh_tags(item_ids):
     return result
 
 
-def get_fresh_tag(item_id, previous_tag=None):
+def get_fresh_tag(item_id, previous_tag=None, cfg: Settings | None = None):
     """Read the tag after a fresh upload, waiting until it changes (Jellyfin async)."""
+    cfg = _cfg(cfg)
     for attempt in range(5):
         try:
             response = SESSION.get(
-                f"{config.SERVER_URL}/Items",
+                f"{cfg.jellyfin_url}/Items",
                 params={"Ids": item_id},
-                headers=_headers(),
+                headers=_headers(cfg),
                 timeout=20,
             )
         except requests.exceptions.RequestException:
@@ -114,20 +133,27 @@ def get_fresh_tag(item_id, previous_tag=None):
     return None
 
 
-def upload_image(item_id, image_bytes):
-    upload_url = f"{config.SERVER_URL}/Items/{item_id}/Images/Primary"
+def upload_image(item_id, image_bytes, cfg: Settings | None = None):
+    cfg = _cfg(cfg)
+    upload_url = f"{cfg.jellyfin_url}/Items/{item_id}/Images/Primary"
     upload_headers = {
-        "Authorization": f'MediaBrowser Token="{config.API_KEY}"',
+        "Authorization": f'MediaBrowser Token="{cfg.jellyfin_api_key}"',
         "Content-Type": "image/jpeg",
     }
-    base64_image = base64.b64encode(image_bytes).decode('utf-8')
+    base64_image = base64.b64encode(image_bytes).decode("utf-8")
     try:
-        upload_response = SESSION.post(upload_url, headers=upload_headers, data=base64_image, timeout=15)
+        upload_response = SESSION.post(
+            upload_url, headers=upload_headers, data=base64_image, timeout=15
+        )
     except requests.exceptions.RequestException as e:
         logger.error("Jellyfin upload request failed for item %s: %s", item_id, e)
         return False
     if upload_response.status_code not in (200, 204):
-        logger.error("Jellyfin upload for item %s returned HTTP %s: %s",
-                     item_id, upload_response.status_code, upload_response.text[:200])
+        logger.error(
+            "Jellyfin upload for item %s returned HTTP %s: %s",
+            item_id,
+            upload_response.status_code,
+            upload_response.text[:200],
+        )
         return False
     return True

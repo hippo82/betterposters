@@ -24,7 +24,42 @@ function renderApp() {
 
 const ITEMS_PAYLOAD = { items: [], total: 0, offset: 0, limit: 50 };
 
-function stubFetch() {
+const INFO_PAYLOAD = {
+  api_enabled: true,
+  public_api_url: "http://127.0.0.1:9123",
+  gui_url: "http://127.0.0.1:8081",
+  gui_version: "dev",
+  uptime_seconds: 1,
+  curl_examples: {
+    status: 'curl -s -H "X-API-Token: <token>" http://127.0.0.1:9123/status',
+    metrics: 'curl -s -H "X-API-Token: <token>" http://127.0.0.1:9123/metrics',
+    refresh:
+      'curl -s -X POST -H "X-API-Token: <token>" http://127.0.0.1:9123/refresh',
+  },
+};
+
+const SETTINGS_PAYLOAD = {
+  jellyfin_url: "",
+  jellyfin_api_key_set: false,
+  poster_lang: "en",
+  poster_trend_tags: true,
+  poster_quality_tags: false,
+  poster_show_genre: true,
+  poster_show_rating: true,
+  poster_age_rating: false,
+  poster_rating_source: "avg",
+  update_seasons: true,
+  check_workers: 10,
+  run_interval_minutes: 60,
+  api_rate_limit: 5,
+  api_global_refresh_limit: 20,
+  api_status_rate_limit: 30,
+  auth_fail_limit: 5,
+  auth_lockout_minutes: 10,
+  revision: 0,
+};
+
+function stubFetch(statusPayload: unknown = STATUS_PAYLOAD) {
   vi.stubGlobal(
     "fetch",
     vi.fn(
@@ -33,7 +68,15 @@ function stubFetch() {
           JSON.stringify(
             String(input).startsWith("/api/items")
               ? ITEMS_PAYLOAD
-              : STATUS_PAYLOAD,
+              : String(input).startsWith("/api/settings")
+              ? SETTINGS_PAYLOAD
+              : String(input).startsWith("/api/tokens")
+              ? []
+              : String(input).startsWith("/api/backups")
+              ? []
+              : String(input).startsWith("/api/info")
+              ? INFO_PAYLOAD
+              : statusPayload,
           ),
           {
             status: 200,
@@ -53,7 +96,7 @@ afterEach(() => {
 });
 
 describe("App", () => {
-  it("renders the three view tabs with Dashboard selected", () => {
+  it("renders the seven view tabs with Dashboard selected", () => {
     renderApp();
 
     const tabs = screen.getAllByRole("tab");
@@ -61,12 +104,26 @@ describe("App", () => {
       "Dashboard",
       "Library",
       "Logs",
+      "Backups",
+      "API keys",
+      "API",
+      "Settings",
     ]);
     expect(screen.getByRole("tab", { name: "Dashboard" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
     expect(screen.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+  });
+
+  it("opens the settings form as the last tab", async () => {
+    const user = userEvent.setup();
+    renderApp();
+
+    await user.click(screen.getByRole("tab", { name: "Settings" }));
+
+    expect(screen.getByRole("heading", { name: "Settings" })).toBeVisible();
+    expect(screen.getByRole("tabpanel")).toHaveAccessibleName("Settings");
   });
 
   it("switches to the Library view on click", async () => {
@@ -87,6 +144,20 @@ describe("App", () => {
     expect(screen.getByRole("tabpanel")).toHaveAccessibleName("Library");
   });
 
+  it("wires the system tabs to their views", async () => {
+    const user = userEvent.setup();
+    renderApp();
+
+    await user.click(screen.getByRole("tab", { name: "API keys" }));
+    expect(screen.getByRole("heading", { name: "API keys" })).toBeVisible();
+
+    await user.click(screen.getByRole("tab", { name: "Backups" }));
+    expect(screen.getByRole("heading", { name: "Backups" })).toBeVisible();
+
+    await user.click(screen.getByRole("tab", { name: "API" }));
+    expect(screen.getByRole("heading", { name: "API" })).toBeVisible();
+  });
+
   it("moves the selection with the arrow keys", async () => {
     const user = userEvent.setup();
     renderApp();
@@ -103,5 +174,31 @@ describe("App", () => {
 
     expect(await screen.findByText("Connected")).toBeVisible();
     expect(screen.getByRole("status")).toHaveTextContent("Connected");
+  });
+
+  it("opens Settings from the run that could not start", async () => {
+    const user = userEvent.setup();
+    stubFetch({
+      ...STATUS_PAYLOAD,
+      last_result: {
+        updated: 0,
+        skipped: 0,
+        errors: 0,
+        error_reason: "Jellyfin is not configured",
+        last_run: "2026-12-10T09:30:00+00:00",
+      },
+    });
+    renderApp();
+
+    await user.click(
+      await screen.findByRole("button", { name: "Open Settings" }),
+    );
+
+    expect(screen.getByRole("tab", { name: "Settings" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByRole("heading", { name: "Settings" })).toBeVisible();
+    expect(screen.getByRole("tabpanel")).toHaveAccessibleName("Settings");
   });
 });
