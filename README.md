@@ -164,11 +164,20 @@ what the container is doing:
 - **Logs** — a tail of the process log with a level filter.
 - **Settings** — the effective configuration, **read-only** (secrets redacted).
 
-Enable it with `GUI_PORT` (the compose files already set it to `8081`):
+The GUI listens on `GUI_PORT`; the compose files already set it to `8081`:
 
 ```env
 GUI_PORT=8081
 ```
+
+Compose **always** runs the GUI: `docker-compose.yml` sets
+`GUI_PORT`/`GUI_BIND` in the service and publishes
+`127.0.0.1:${GUI_PORT:-8081}:8081`, so `GUI_PORT` there only chooses the host
+port. Setting it to an empty value does **not** disable the GUI under compose —
+to turn it off, delete the `GUI_PORT`/`GUI_BIND` environment lines and the
+`127.0.0.1:…:8081` port mapping from the compose file (or run the container
+without them). Run directly (`python main.py`), an empty `GUI_PORT` does disable
+it.
 
 Open <http://127.0.0.1:8081>. **The GUI has no authentication**, so the compose
 files publish it on host loopback only — `127.0.0.1:8081:8081`, not
@@ -177,6 +186,10 @@ through a reverse proxy; put the API behind one instead if you need remote
 access. `GUI_BIND` defaults to `127.0.0.1` outside Docker; the container sets it
 to `0.0.0.0` so the port mapping can reach it, and `GUI_ALLOWED_HOSTS` (default
 `localhost,127.0.0.1,[::1]`) rejects requests whose `Host` is not in that list.
+
+The GUI needs no API and no `API_PORT`; it serves its own `/health` on its port
+(loopback-only), and the image healthcheck tries `8080` and then `8081`, so a
+container running only the GUI is still healthy.
 
 The GUI only runs in **continuous mode**: with `RUN_INTERVAL_MINUTES=0` the
 process does a single run and exits, so there is no long-lived process to serve
@@ -203,6 +216,7 @@ empty until a run or a retry succeeds.
 | `Dockerfile`                    | Container image definition                         |
 | `docker-compose.yml`            | Run container (pulls public image from GHCR)       |
 | `docker-compose.inline.yml`     | Standalone compose with inline parameters          |
+| `healthcheck.py`                | Container healthcheck: `/health` on 8080 or 8081   |
 | `.github/workflows/docker.yml`  | Builds & pushes the image to GHCR on every push    |
 | `.github/workflows/tests.yml`   | Runs the test suite on push and pull request       |
 | `.env.example`                  | Template for `.env`                                |

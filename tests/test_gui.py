@@ -370,6 +370,27 @@ def test_logs_passes_level_filter(client, gui_server):
     assert [entry["level"] for entry in body["entries"]] == ["WARNING", "ERROR"]
 
 
+def test_health_is_ok_from_loopback(client, gui_server):
+    """The container healthcheck: same JSON shape as the API's /health."""
+    response = client.get(f"{gui_server.url}/health", timeout=5)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert isinstance(body["uptime_seconds"], int)
+
+
+def test_health_rejected_for_non_loopback(client, gui_server, monkeypatch):
+    # A non-loopback peer cannot be produced without binding a second
+    # interface, so the predicate is forced; the 200 side is covered above.
+    monkeypatch.setattr(gui.GuiHandler, "_is_loopback", lambda self: False)
+
+    response = client.get(f"{gui_server.url}/health", timeout=5)
+
+    assert response.status_code == 403
+    assert response.json() == {"error": "healthcheck is loopback only"}
+
+
 @pytest.mark.parametrize("path", ["/api/status", "/items/anything", "/"])
 def test_alien_host_is_rejected(client, gui_server, path):
     response = client.get(
@@ -856,6 +877,51 @@ def test_retry_real_item_non_json_is_502(
     assert fetch_all(db_path, "SELECT last_error FROM posters") == [
         ("Jellyfin response unreadable: not json",)
     ]
+
+
+def test_retry_unreadable_response_without_text_records_the_type(
+    client, gui_server, run_env, db_path, monkeypatch
+):
+    """A message-less exception must not leave "unreadable: " in the row."""
+    seed_retry_row(db_path)
+    run_env(items=[jellyfin_item()])
+
+    def no_message():
+        raise TimeoutError
+
+    monkeypatch.setattr(jellyfin, "get_media_items", no_message)
+    gui_server.deps.retry_async = False
+
+    response = client.post(
+        f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 502
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [
+        ("Jellyfin response unreadable: TimeoutError",)
+    ]
+
+
+def test_retry_unreadable_response_is_truncated_with_an_ellipsis(
+    client, gui_server, run_env, db_path, monkeypatch
+):
+    seed_retry_row(db_path)
+    run_env(items=[jellyfin_item()])
+
+    def huge_message():
+        raise ValueError("x" * 400)
+
+    monkeypatch.setattr(jellyfin, "get_media_items", huge_message)
+    gui_server.deps.retry_async = False
+
+    response = client.post(
+        f"{gui_server.url}/api/items/m1/refresh", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 502
+    (reason,) = fetch_all(db_path, "SELECT last_error FROM posters")[0]
+    assert len(reason) == 200
+    assert reason.endswith("…")
 
 
 def test_run_thread_start_failure_releases_lock(client, gui_server, monkeypatch):

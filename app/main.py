@@ -305,9 +305,13 @@ def retry_item(
                 # A None return means "unreachable"; an exception here is a
                 # response that arrived but could not be read. Keep the two
                 # reasons apart, or the row blames the network for bad JSON.
-                _record_retry_failure(
-                    item_id, f"Jellyfin response unreadable: {exc}"[:200]
-                )
+                # str(exc) is empty for KeyError/TimeoutError and friends, and
+                # "unreadable: " alone tells the operator nothing.
+                detail = str(exc).strip() or type(exc).__name__
+                reason = f"Jellyfin response unreadable: {detail}"
+                if len(reason) > 200:
+                    reason = reason[:199] + "…"
+                _record_retry_failure(item_id, reason)
                 raise
             if items is None:
                 reason = "Jellyfin library unreachable"

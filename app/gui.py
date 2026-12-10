@@ -4,8 +4,9 @@ Loaded lazily by ``main.py`` only when ``GUI_PORT`` is set *and* the process is
 in continuous mode (``RUN_INTERVAL_MINUTES > 0``). Nothing in this module runs
 on import: the handler and the server are created by ``start_gui_server``.
 
-Routes (all guarded by the ``Host`` allowlist):
+Routes (all guarded by the ``Host`` allowlist, except ``/health``):
 
+  GET /health        loopback-only Docker healthcheck, no data
   GET /api/status    last run, live progress, SPA build date, uptime
   GET /api/items     paged search over the ``posters`` table
   GET /api/logs      log entries newer than ``after`` (bounded ring)
@@ -343,13 +344,39 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             extra_headers={"Allow": "GET", "Connection": "close"},
         )
 
+    def _is_loopback(self) -> bool:
+        return self.client_address[0] in ("127.0.0.1", "::1")
+
+    def _handle_health(self) -> None:
+        """Docker healthcheck: same shape as the API's ``/health``.
+
+        Runs before the Host allowlist, like the API's route, so an unusual
+        ``GUI_ALLOWED_HOSTS`` cannot make the container look unhealthy. The
+        answer carries no data and is loopback-only, so there is nothing for a
+        rebound Host header to reach.
+        """
+        if self._is_loopback():
+            self._send(
+                200,
+                {
+                    "status": "ok",
+                    "uptime_seconds": max(
+                        0, int(time.monotonic() - self.deps.start_time)
+                    ),
+                },
+            )
+        else:
+            self._send(403, {"error": "healthcheck is loopback only"})
+
     def do_GET(self) -> None:
-        if not self._guard():
-            return
         url = urlsplit(self.path)
         query = parse_qs(url.query)
         path = url.path
-        if path == "/api/status":
+        if path == "/health":
+            self._handle_health()
+        elif not self._guard():
+            return
+        elif path == "/api/status":
             self._handle_status()
         elif path == "/api/items":
             self._handle_items(query)
