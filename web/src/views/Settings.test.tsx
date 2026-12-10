@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -115,6 +121,58 @@ describe("Settings", () => {
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
   });
 
+  it("never sends a blank API key, even while the field is being replaced", async () => {
+    const user = userEvent.setup();
+    vi.mocked(patchSettings).mockResolvedValue({
+      ...SAVED,
+      poster_lang: "pl",
+      revision: 4,
+    });
+    renderSettings();
+
+    await screen.findByLabelText("Server URL");
+    await user.click(screen.getByRole("button", { name: "Replace key" }));
+    // The field is now editable and left empty: that means "keep the stored
+    // key", so it must not appear in the patch at all.
+    expect(screen.getByLabelText("API key")).toHaveValue("");
+
+    await user.selectOptions(screen.getByLabelText("Language"), "pl");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    const body = vi.mocked(patchSettings).mock.calls[0]?.[0];
+    expect(body).toEqual({ poster_lang: "pl" });
+    expect(body).not.toHaveProperty("jellyfin_api_key");
+    expect(await screen.findByText("Saved")).toBeVisible();
+  });
+
+  it("keeps edits typed while the save is in flight and says so", async () => {
+    const user = userEvent.setup();
+    let settle: (value: Settings) => void = () => {};
+    vi.mocked(patchSettings).mockReturnValue(
+      new Promise<Settings>((resolve) => {
+        settle = resolve;
+      }),
+    );
+    renderSettings();
+
+    const url = await screen.findByLabelText("Server URL");
+    await user.clear(url);
+    await user.type(url, "http://first:8096");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    // Typed while the PATCH is still open; it was not part of the request.
+    await user.type(url, "/later");
+
+    await act(async () => {
+      settle({ ...SAVED, jellyfin_url: "http://first:8096", revision: 4 });
+    });
+
+    expect(await screen.findByText(/later edits are still unsaved/i))
+      .toBeVisible();
+    expect(url).toHaveValue("http://first:8096/later");
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+  });
+
   it("renders a 422 next to the field and keeps the draft", async () => {
     const user = userEvent.setup();
     vi.mocked(patchSettings).mockRejectedValue(
@@ -133,6 +191,9 @@ describe("Settings", () => {
     expect(workers).toHaveAttribute("aria-invalid", "true");
     expect(workers).toHaveValue(0);
     expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+    // Nothing was stored, so no success line may appear — not even beside the
+    // "Not saved" summary.
+    expect(screen.queryByText("Saved")).not.toBeInTheDocument();
   });
 
   it("restores the fetched values on Reset", async () => {
@@ -227,5 +288,26 @@ describe("Settings", () => {
 
     expect(screen.getByText("Preview unavailable")).toBeVisible();
     expect(screen.queryByRole("img")).not.toBeInTheDocument();
+  });
+
+  it("clears a failed preview the moment the sample id changes", async () => {
+    renderSettings();
+
+    const preview = await screen.findByRole("img", {
+      name: "Poster preview for tt0111161",
+    });
+    fireEvent.error(preview);
+    expect(screen.getByText("Preview unavailable")).toBeVisible();
+
+    // No timers are advanced: the placeholder must go at once, while the
+    // debounced fetch for the new id is still pending.
+    fireEvent.change(screen.getByLabelText("Sample IMDb id"), {
+      target: { value: "tt0068646" },
+    });
+
+    expect(screen.queryByText("Preview unavailable")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("img", { name: "Poster preview for tt0068646" }),
+    ).toBeVisible();
   });
 });

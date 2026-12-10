@@ -158,6 +158,53 @@ function diff(form: FormState, saved: SettingsSnapshot): SettingsPatch {
   return patch;
 }
 
+/** The form after a save: the stored snapshot, except for every field the
+ * draft still differs on, which keeps exactly what the user typed.
+ *
+ * `leftover` is the draft's own difference against the response, so a field
+ * that was part of the request and still holds the sent value takes the stored
+ * (normalised) one, while anything typed while the request was open survives.
+ */
+function rebaseForm(
+  updated: SettingsSnapshot,
+  draft: FormState,
+  leftover: SettingsPatch,
+): FormState {
+  const next = toForm(updated);
+  if (leftover.jellyfin_url !== undefined) {
+    next.jellyfin_url = draft.jellyfin_url;
+  }
+  if (leftover.poster_lang !== undefined) next.poster_lang = draft.poster_lang;
+  if (leftover.poster_rating_source !== undefined) {
+    next.poster_rating_source = draft.poster_rating_source;
+  }
+  if (leftover.poster_trend_tags !== undefined) {
+    next.poster_trend_tags = draft.poster_trend_tags;
+  }
+  if (leftover.poster_quality_tags !== undefined) {
+    next.poster_quality_tags = draft.poster_quality_tags;
+  }
+  if (leftover.poster_show_genre !== undefined) {
+    next.poster_show_genre = draft.poster_show_genre;
+  }
+  if (leftover.poster_show_rating !== undefined) {
+    next.poster_show_rating = draft.poster_show_rating;
+  }
+  if (leftover.poster_age_rating !== undefined) {
+    next.poster_age_rating = draft.poster_age_rating;
+  }
+  if (leftover.update_seasons !== undefined) {
+    next.update_seasons = draft.update_seasons;
+  }
+  for (const field of NUMBER_FIELDS) {
+    if (leftover[field] !== undefined) next[field] = draft[field];
+  }
+  if (leftover.jellyfin_api_key !== undefined) {
+    next.jellyfin_api_key = draft.jellyfin_api_key;
+  }
+  return next;
+}
+
 function previewOptions(form: FormState): PreviewOptions {
   return {
     lang: form.poster_lang,
@@ -367,13 +414,19 @@ export function Settings() {
   const [probe, setProbe] = useState<Notice | null>(null);
   const formRef = useRef<HTMLFormElement | null>(null);
   const [validationAttempt, setValidationAttempt] = useState(0);
+  /** The revision this form already reflects; a save of our own must not
+   * replace drafts that were typed while its request was in flight. */
+  const appliedRevision = useRef<number | null>(null);
 
   const base = saved.data;
 
   // The saved snapshot is the baseline: it fills the form on load and again
-  // after a save, which is what clears the dirty state.
+  // when a snapshot this form has not seen arrives. A revision this form
+  // already reflects is skipped, so a save's own response cannot wipe a draft.
   useEffect(() => {
     if (!base) return;
+    if (appliedRevision.current === base.revision) return;
+    appliedRevision.current = base.revision;
     setForm(toForm(base));
   }, [base]);
 
@@ -394,11 +447,21 @@ export function Settings() {
   const save = useMutation<SettingsSnapshot, Error, SettingsPatch>({
     mutationFn: (body) => patchSettings(body),
     onSuccess: (updated) => {
+      appliedRevision.current = updated.revision;
       queryClient.setQueryData(["settings"], updated);
-      setForm(toForm(updated));
+      // Only the fields that still hold what was sent take the stored value;
+      // anything typed while the PATCH was in flight keeps its draft and stays
+      // dirty, so "Saved" is never a claim about edits it did not send.
+      const leftover = form ? diff(form, updated) : {};
+      setForm(form ? rebaseForm(updated, form, leftover) : toForm(updated));
       setErrors({});
-      setReplacingKey(false);
-      setNotice({ tone: "success", text: "Saved" });
+      if (leftover.jellyfin_api_key === undefined) setReplacingKey(false);
+      setNotice({
+        tone: "success",
+        text: Object.keys(leftover).length > 0
+          ? "Saved — later edits are still unsaved."
+          : "Saved",
+      });
     },
     onError: (error) => {
       if (error instanceof ApiError && error.status === 422) {

@@ -56,9 +56,15 @@ export function PosterPreview({ options }: { options: PreviewOptions }) {
     if (target === null) return;
     const id = window.setTimeout(() => {
       setSrc(target);
-      setFailed(false);
     }, DEBOUNCE_MS);
     return () => window.clearTimeout(id);
+  }, [target]);
+
+  // A failed image belongs to the option set that produced it: as soon as the
+  // sample id or an option moves, the placeholder gives way and the box waits
+  // for the debounced fetch instead of flashing "unavailable" for 300 ms.
+  useEffect(() => {
+    setFailed(false);
   }, [target]);
 
   return (
