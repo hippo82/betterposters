@@ -1795,6 +1795,33 @@ def test_info_falls_back_to_the_request_host_and_api_port(
     )
 
 
+def test_info_reports_the_api_as_enabled_when_api_port_is_set(
+    client, gui_server, monkeypatch
+):
+    monkeypatch.setattr(config, "API_PORT", "9123")
+
+    body = client.get(f"{gui_server.url}/api/info", timeout=5).json()
+
+    # a JSON boolean, not the string the config holds
+    assert body["api_enabled"] is True
+
+
+def test_info_reports_the_api_as_disabled_without_api_port(
+    client, gui_server, monkeypatch
+):
+    monkeypatch.setattr(config, "PUBLIC_API_URL", "")
+    monkeypatch.setattr(config, "API_PORT", "")
+
+    response = client.get(f"{gui_server.url}/api/info", timeout=5)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["api_enabled"] is False
+    # the rest of the payload stays: the SPA still prints the GUI's own address
+    assert body["gui_url"] == gui_server.url
+    assert body["public_api_url"] == gui_server.url
+
+
 @pytest.mark.parametrize(
     "path,allow",
     [

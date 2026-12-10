@@ -16,7 +16,7 @@ Routes (all guarded by the ``Host`` allowlist, except ``/health``):
   GET /api/tokens    the token list, without hashes
   POST /api/tokens   issue a token; the plaintext is returned once (custom header)
   DELETE /api/tokens/{id}  revoke one token, 204 (custom header required)
-  GET /api/info      public URLs, versions and masked curl examples
+  GET /api/info      public URLs, versions, masked curl examples, API on/off
   POST /api/backup   snapshot the database now, keep the newest five (custom header)
   GET /api/backups   the snapshot list (a bare array), newest first
   GET /api/backups/{name}  download one snapshot, as an attachment
@@ -1127,12 +1127,20 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         self._send_empty(204)
 
     def _handle_info(self) -> None:
+        """The public addresses to copy, plus whether the API is running at all.
+
+        ``api_enabled`` repeats the test ``main.py`` uses to load ``api.py``: the
+        API exists only when ``API_PORT`` is set. Without it the addresses and
+        examples below would describe an endpoint nothing listens on, so the SPA
+        shows the "set API_PORT" hint instead of printing them.
+        """
         host = self.headers.get("Host") or ""
         scheme = _request_scheme(self.headers.get("X-Forwarded-Proto"))
         api_url = _public_api_url(host, scheme)
         self._send(
             200,
             {
+                "api_enabled": bool(config.API_PORT),
                 "public_api_url": api_url,
                 "gui_url": f"{scheme}://{host}" if host else "",
                 "gui_version": _gui_version(self.deps.dist_dir),
