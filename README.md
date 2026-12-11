@@ -104,6 +104,7 @@ then waits for `RUN_INTERVAL_MINUTES` again, so a restart is not a wasted cycle:
 | --- | --- | --- |
 | `DB_PATH` | `/app/data/betterposters.db` | database location |
 | `API_PORT` | unset (API off) | public API port |
+| `TRUST_PROXY_HEADERS` | `false` | take the client identity from `CF-Connecting-IP` / `X-Forwarded-For`; only behind a proxy you control — see [Security notes](#security-notes) |
 | `GUI_PORT`, `GUI_BIND` | `8081`, `127.0.0.1` | console port and interface |
 | `GUI_DIST` | `gui_dist/` | built SPA directory |
 | `PUID`, `PGID` | `1000`, `1000` | container user |
@@ -124,9 +125,10 @@ in the console.
 
 **Secrets, and what a backup contains.** The settings row holds the Jellyfin API
 key and the token table holds the API tokens as `sha256` hashes only; the
-database file is set to mode `0600` at startup. **A backup contains the Jellyfin
-key and the token hashes**, so a downloaded snapshot is a credential: keep it
-private and delete it when it is no longer needed. To rotate the Jellyfin key,
+database file is set to mode `0600` at startup, and every snapshot is written
+`0600` as well. **A backup contains the Jellyfin key and the token hashes**, so
+a downloaded snapshot is a credential: keep it private and delete it when it is
+no longer needed. To rotate the Jellyfin key,
 paste the new one in the Settings form and save — the next run uses it. The form
 shows whether a key is stored and leaves it untouched when the field is blank,
 so a save never wipes it by accident.
@@ -168,7 +170,7 @@ Security hardening:
 - **Token comparison is timing-safe** (`hmac.compare_digest`).
 - **Failed-attempt lockout:** after `AUTH_FAIL_LIMIT` (default `5`) wrong
   tokens within `AUTH_LOCKOUT_MINUTES` (default `10`), the client gets `403`
-  with `Retry-After`; a successful login resets the counter.
+  with `Retry-After`; a successful request resets the counter.
 - **Unknown HTTP methods return `405`** (`Allow: GET, POST`).
 - `/health` is loopback-only (Docker healthcheck).
 
@@ -237,6 +239,37 @@ and configuring — what the container is doing:
 - **Backups** — take a database snapshot, list the newest five, download one.
 - **API** — the API and console URLs plus copy-paste `curl` examples.
 
+The screens are backed by a JSON API on the same port. `/health` is the only
+route outside the `Host` allowlist: it answers loopback requests before the
+check runs. Every other route, static files included, is rejected with `421`
+when `Host` is not in `GUI_ALLOWED_HOSTS`.
+
+| Method   | Path                            | Purpose |
+| -------- | ------------------------------- | ------- |
+| `GET`    | `/api/status`                   | Last run, live progress, SPA build date, uptime |
+| `GET`    | `/api/items`                    | Paged search over the poster table (`offset`, `limit`, `q`, `type`, `state`) |
+| `GET`    | `/api/logs`                     | Log entries after `after=<id>`, with an optional `level` filter |
+| `GET`    | `/api/settings`                 | The stored configuration, the Jellyfin key as a boolean |
+| `PATCH`  | `/api/settings`                 | Partial update; `422` with per-field errors, nothing written |
+| `POST`   | `/api/settings/test-jellyfin`   | Probe a URL/key, or the stored pair; an unreachable server still answers `200` with `{"ok": false}` |
+| `GET`    | `/api/tokens`                   | Token list, without hashes |
+| `POST`   | `/api/tokens`                   | Issue a token; the plaintext is in this one response only |
+| `DELETE` | `/api/tokens/{id}`              | Revoke one token (`204`); an unknown or already revoked id is `404` |
+| `POST`   | `/api/items/{id}/refresh`       | Force-refresh one item; `409` while a run holds the lock |
+| `POST`   | `/api/run`                      | Start one run in a background thread; `202`, or `202 already running` |
+| `GET`    | `/api/backups`                  | Snapshot list, newest first |
+| `POST`   | `/api/backup`                   | Snapshot the database now, keep the newest five |
+| `GET`    | `/api/backups/{name}`           | Download one snapshot as an attachment |
+| `GET`    | `/api/preview/poster/{imdb_id}` | The btttr.cc poster for one id under the query options, proxied read-only |
+| `GET`    | `/api/preview/jellyfin/{item_id}`| The Jellyfin cover for one item, proxied read-only |
+| `GET`    | `/api/info`                     | Public URLs, versions, masked `curl` examples, the API's endpoint catalog |
+| `GET`    | `/health`                       | Loopback-only healthcheck; no data |
+
+The mutating routes — the settings `PATCH`, the Jellyfin probe, the token `POST`
+and `DELETE`, the item refresh, `/api/run` and `/api/backup` — additionally
+require `X-Requested-With: betterposters-gui` and, when `Origin` is present, the
+console's own origin or a `GUI_DEV_ORIGIN` entry. The rest are plain reads.
+
 The GUI listens on `GUI_PORT`; the compose files already set it to `8081`:
 
 ```env
@@ -301,14 +334,28 @@ no tag fetch — leaves the table as it was, and such a run skips pruning too.
   the container exits at startup with `EPERM`. The root filesystem stays
   writable on purpose: the app writes the database, its backups and
   `__pycache__`.
-- **`TRUST_PROXY_HEADERS` (default `false`)`: set it to `true` only when a
-  reverse proxy you control sets `CF-Connecting-IP` / `X-Forwarded-For` on
-  every request.** With the header trusted, a client that can reach the API
-  directly can send a unique value per request and get a fresh rate-limit
-  bucket each time, so the per-client limits and the failed-attempt lockout
-  stop doing anything. The build at this revision reads the header
-  unconditionally and does not consult the variable yet, so until it does,
-  keep the API on loopback (above).
+- **The console has no authentication, by design; the loopback mapping is the
+  boundary.** The compose files publish it as
+  `127.0.0.1:${GUI_PORT:-8081}:8081`, and that is the whole access control.
+  `GUI_ALLOWED_HOSTS` and the `X-Requested-With` gate stop a web page in the
+  operator's browser from driving the console; they stop nothing that runs on
+  the host. Anything that reaches the port can issue API tokens, spend the
+  stored Jellyfin key and download the database.
+- **The database and every backup are credentials.** The settings row holds the
+  Jellyfin API key and `api_tokens` holds the token hashes. The database file is
+  chmod `0600` at startup (`app/db.py`) and each snapshot is created `0600`
+  (`app/backup.py`), so neither is readable by other accounts on the host. A
+  snapshot you download is the same secret in another place: keep it private and
+  delete it when it is no longer needed.
+- **`TRUST_PROXY_HEADERS` (default `false`) chooses the client identity the rate
+  limits and the lockout are keyed on.** Left alone, that identity is the socket
+  peer, so a client cannot mint a fresh bucket by sending a header — and every
+  client behind a reverse proxy shares one bucket (the proxy's address). Set it
+  to `true` only when a proxy you control **replaces** `CF-Connecting-IP` /
+  `X-Forwarded-For` on every request. With an appending proxy the first
+  `X-Forwarded-For` entry — the one `app/api.py` reads — is whatever the client
+  sent, and the per-client limits and the failed-attempt lockout stop doing
+  anything. It is read from `config.py`, so changing it needs a restart.
 - **`.env` holds the API token and the Jellyfin key — keep it `0600`**
   (`chmod 600 .env`). A world-readable `.env` hands both credentials to every
   account on the host, which is exactly what `0600` on the database prevents.
@@ -320,14 +367,23 @@ no tag fetch — leaves the table as it was, and such a run skips pruning too.
 | `main.py`                       | Entry point (thin launcher)                       |
 | `app/`                          | Application package                               |
 | `app/main.py`                   | Orchestration (run loop)                          |
-| `app/config.py`                 | Environment configuration                         |
+| `app/config.py`                 | Infrastructure from the environment (ports, paths, log level) |
+| `app/settings.py`               | Stored configuration: one row, read as an immutable snapshot |
+| `app/posters.py`                | btttr.cc poster URL construction and the option hash |
 | `app/jellyfin.py`               | Jellyfin API client                               |
 | `app/btttr.py`                  | btttr.cc poster source (ETag)                     |
-| `app/db.py`                     | SQLite persistence                                |
+| `app/db.py`                     | SQLite persistence: posters, request stats, settings, tokens |
+| `app/tokens.py`                 | API tokens: issue, verify by `sha256` hash, revoke |
+| `app/backup.py`                 | Manual database snapshots: create, list, resolve, prune |
+| `app/logbuf.py`                 | Bounded log ring buffer behind the console's log view |
+| `app/net.py`                    | The loopback check the two `/health` routes share |
 | `app/api.py`                    | Optional REST API (loaded when `API_PORT` is set) |
 | `app/gui.py`                    | Web GUI server (loaded when `GUI_PORT` is set)    |
+| `tests/`                        | pytest suite, one file per module; offline        |
+| `docs/`                         | Design documents, implementation plans, security review |
 | `web/`                          | GUI sources (Vite + React); built into `gui_dist/` |
 | `Dockerfile`                    | Container image definition                         |
+| `entrypoint.py`                 | Container entrypoint: chown `data/`, drop to `PUID:PGID`, run `main.py` |
 | `docker-compose.yml`            | Run container (pulls public image from GHCR)       |
 | `docker-compose.inline.yml`     | Standalone compose with inline parameters          |
 | `healthcheck.py`                | Container healthcheck: `/health` on 8080 or 8081   |
@@ -335,10 +391,27 @@ no tag fetch — leaves the table as it was, and such a run skips pruning too.
 | `.github/workflows/tests.yml`   | Runs the test suite on push and pull request       |
 | `.env.example`                  | Template for `.env`                                |
 
+## Documentation
+
+- `docs/specs/` — design documents: the console
+  (`2026-12-07-gui-design.md`), the test suite
+  (`2026-12-07-test-suite-design.md`) and phase 2, runtime configuration
+  (`2026-12-10-faza2-design.md`).
+- `docs/plans/` — the task-level implementation plans that go with them.
+- `docs/security/2026-12-11-security-review.md` — the defensive review of
+  `main` at `5f86ac5`: threat model, findings F-01 to F-12, accepted risks and
+  the recommended actions. It predates the fixes in `d21d26d` and `9ea8b12` and
+  does not record their status, so check a finding against the current code
+  before acting on it.
+
 ## Tests
 
-The suite runs offline (no Jellyfin or btttr.cc access required). From a fresh
-clone, which has no virtual environment and no published project manifest:
+Two suites, both offline: the Python tests replace the Jellyfin and btttr.cc
+clients with fakes, and the SPA tests run in jsdom, so neither needs a network,
+a Jellyfin server or a container.
+
+**Python — 665 tests.** From a fresh clone, which has no virtual environment
+and no published project manifest:
 
 ```bash
 uv venv
@@ -349,10 +422,27 @@ uv run --no-sync pytest -q
 On a fresh clone `--no-sync` is harmless — there is no project environment to
 sync. It is passed so that running from a directory that holds the local,
 gitignored `pyproject.toml` avoids a resolve/sync against that manifest, which
-needs the registry and can rewrite the venv. CI
-(`.github/workflows/tests.yml`) installs the pinned `pytest`, `requests` and
-`python-dotenv` versions the lockfile resolves, then runs `pytest -q` on every
-push and pull request.
+needs the registry and can rewrite the venv.
+
+**Web — 118 tests.** With pnpm 10 installed (`npx --yes pnpm@10 …` works without
+one):
+
+```bash
+cd web
+pnpm install
+pnpm test        # vitest run
+pnpm typecheck   # tsc --noEmit on both tsconfigs
+```
+
+**CI.** `.github/workflows/tests.yml` runs two jobs on every push and pull
+request:
+
+- `pytest` pins `pytest==9.2.0`, `requests==2.34.2` and `python-dotenv==1.2.3`
+  in the workflow — `pyproject.toml` and `uv.lock` are kept out of the
+  repository — and then runs `pytest -q`.
+- `web` installs with `pnpm --dir web install --frozen-lockfile` (Node 24,
+  pnpm 10.34.9), then runs typecheck, `pnpm --dir web test` and
+  `pnpm --dir web run build`.
 
 ## Acknowledgments
 
