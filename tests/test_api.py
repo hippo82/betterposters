@@ -9,15 +9,17 @@ recorded by the autouse ``api_state`` fixture instead of written to disk.
 
 import contextlib
 import http.server
+import io
 import threading
 import time
+from collections import deque
 
 import pytest
 import requests
 
 from app import api, config, logbuf, tokens
 
-from tests.support import fetch_all
+from tests.support import StubSocket, fetch_all
 
 TOKEN = "secret"  # api_state pins config.API_TOKEN to this value
 AUTH = {"X-API-Token": TOKEN}
@@ -500,13 +502,6 @@ def test_unknown_path_returns_404(client, server):
     [
         pytest.param(
             "GET",
-            "/nope",
-            {},
-            {"endpoint": "/nope", "method": "GET", "status": 404},
-            id="unknown-path-404",
-        ),
-        pytest.param(
-            "GET",
             "/status",
             AUTH,
             {"endpoint": "/status", "method": "GET", "status": 200},
@@ -532,6 +527,30 @@ def test_api_logging_records_exact_request(
     # wait for the post-response _log_stats call, then assert its exact shape
     assert api_logged.wait(2) is True, "request was not recorded"
     assert api_log_calls == [expected]
+
+
+def test_unknown_path_is_not_recorded(client, server, api_log_calls, api_logged):
+    """A scan must not persist an attacker-chosen endpoint (F-02)."""
+    base_url, _ = server
+
+    response = client.get(f"{base_url}/nope-deadbeef", timeout=5)
+
+    assert response.status_code == 404
+    # bounded absence check: the handler logs after responding
+    assert api_logged.wait(0.2) is False, f"unknown path was logged: {api_log_calls}"
+    assert api_log_calls == []
+
+
+def test_stats_endpoint_carries_no_query_string(
+    client, server, api_log_calls, api_logged
+):
+    base_url, _ = server
+
+    response = client.get(f"{base_url}/status", params={"token": TOKEN}, timeout=5)
+
+    assert response.status_code == 200
+    assert api_logged.wait(2) is True
+    assert api_log_calls == [{"endpoint": "/status", "method": "GET", "status": 200}]
 
 
 def test_status_answers_from_the_snapshot_while_the_live_dict_is_unsafe(client, server):
@@ -619,3 +638,195 @@ def test_api_disabled_without_token(client, server, monkeypatch):
 
     assert response.status_code == 503
     assert response.json() == {"error": "API token not configured"}
+
+
+# --- security review F-01: client identity comes from the peer unless trusted ---
+
+
+def _bare_handler(**headers):
+    """An ApiHandler with headers and a peer, without a socket underneath."""
+    handler = object.__new__(api.ApiHandler)
+    handler.headers = headers
+    handler.client_address = ("127.0.0.1", 1234)
+    return handler
+
+
+def test_forwarded_header_does_not_choose_the_client_key_by_default(monkeypatch):
+    monkeypatch.setattr(config, "TRUST_PROXY_HEADERS", False)
+    handler = _bare_handler(**{"X-Forwarded-For": "203.0.113.7"})
+
+    assert handler._client_key() == "127.0.0.1"
+
+
+def test_forwarded_header_is_the_client_key_only_when_trusted(monkeypatch):
+    monkeypatch.setattr(config, "TRUST_PROXY_HEADERS", True)
+
+    first = _bare_handler(**{"X-Forwarded-For": "203.0.113.7, 10.0.0.1"})
+    second = _bare_handler(**{"CF-Connecting-IP": "198.51.100.9"})
+    empty = _bare_handler(**{"X-Forwarded-For": "  "})
+
+    # a chain keeps its first entry; the newline-free value is otherwise verbatim
+    assert first._client_key() == "203.0.113.7"
+    assert second._client_key() == "198.51.100.9"
+    # an unusable header falls back to the peer, never to the raw value
+    assert empty._client_key() == "127.0.0.1"
+
+
+def test_client_key_rejects_control_characters_and_caps_the_length(monkeypatch):
+    monkeypatch.setattr(config, "TRUST_PROXY_HEADERS", True)
+
+    controlled = _bare_handler(**{"X-Forwarded-For": "evil\x1b[2J, 10.0.0.1"})
+    oversized = _bare_handler(**{"X-Forwarded-For": "a" * 200})
+
+    assert controlled._client_key() == "127.0.0.1"
+    assert oversized._client_key() == "a" * 64
+
+
+def test_rotating_forwarded_headers_does_not_split_the_lockout(
+    client, server, live_settings, monkeypatch
+):
+    """The F-01 reproduction: one forged key per request must cost one bucket."""
+    base_url, _ = server
+    monkeypatch.setattr(config, "TRUST_PROXY_HEADERS", False)
+    live_settings(auth_fail_limit=3)
+
+    responses = [
+        client.get(
+            f"{base_url}/status",
+            headers={"X-API-Token": "wrong", "X-Forwarded-For": f"203.0.113.{i}"},
+            timeout=5,
+        )
+        for i in range(1, 5)
+    ]
+
+    assert [r.status_code for r in responses] == [401, 401, 403, 403]
+    assert set(api._auth_failures) == {"127.0.0.1"}
+
+
+def test_auth_failures_store_evicts_idle_and_least_recent_keys(monkeypatch):
+    monkeypatch.setattr(api, "_STORE_MAX_KEYS", 4)
+    now = time.monotonic()
+
+    api._auth_failures.update({f"idle{i}": deque([now - 3600]) for i in range(6)})
+    api._register_auth_failure("fresh")
+
+    # every seeded key is outside the lockout window, so all six go
+    assert set(api._auth_failures) == {"fresh"}
+
+    api._auth_failures.clear()
+    api._auth_failures.update({f"live{i}": deque([now - i]) for i in range(6)})
+    api._register_auth_failure("newest")
+
+    assert len(api._auth_failures) <= 4
+    assert "newest" in api._auth_failures
+
+
+def test_auth_failure_deque_is_trimmed_to_the_limit(live_settings):
+    """A locked-out client cannot grow its own bucket without changing an answer."""
+    live_settings(auth_fail_limit=2)
+
+    locked = [api._register_auth_failure("client") for _ in range(50)]
+
+    assert locked[-1] is True
+    assert len(api._auth_failures["client"]) == 2
+
+
+# --- security review F-03: socket timeout and a bounded connection count ---
+
+
+def test_api_handler_sets_a_socket_timeout():
+    assert api.ApiHandler.timeout == 10
+
+
+def test_bounded_server_refuses_connections_beyond_the_cap(monkeypatch):
+    httpd = api.BoundedThreadingHTTPServer(
+        ("127.0.0.1", 0), api.ApiHandler, max_connections=2
+    )
+    started = []
+    monkeypatch.setattr(
+        http.server.ThreadingHTTPServer,
+        "process_request",
+        lambda self, request, address: started.append(request),
+    )
+    try:
+        first, second = StubSocket(), StubSocket()
+        httpd.process_request(first, ("127.0.0.1", 1))
+        httpd.process_request(second, ("127.0.0.1", 2))
+
+        refused = StubSocket()
+        httpd.process_request(refused, ("127.0.0.1", 3))
+
+        assert started == [first, second]
+        assert refused.sent.startswith(b"HTTP/1.0 503")
+        assert refused.closed is True
+
+        httpd.shutdown_request(first)
+        third = StubSocket()
+        httpd.process_request(third, ("127.0.0.1", 4))
+        assert started == [first, second, third]
+    finally:
+        httpd.server_close()
+
+
+# --- security review F-05: the access log never carries the query string ---
+
+
+def test_access_log_omits_the_query_string(client, server, monkeypatch):
+    captured = io.StringIO()
+    monkeypatch.setattr(api, "_STDERR", captured)
+    base_url, _ = server
+
+    response = client.get(f"{base_url}/status", params={"token": TOKEN}, timeout=5)
+
+    assert response.status_code == 200
+    log = captured.getvalue()
+    assert TOKEN not in log
+    assert "GET /status 200" in log
+    assert "?" not in log
+
+
+# --- security review F-10: no interpreter version in the Server header ---
+
+
+def test_server_header_does_not_disclose_the_python_version(client, server):
+    base_url, _ = server
+
+    response = client.get(f"{base_url}/health", timeout=5)
+
+    assert response.headers["Server"].startswith("BetterPosters/1.0")
+    assert "Python" not in response.headers["Server"]
+
+
+# --- security review F-11: the client label is clamped and printable ---
+
+
+def test_client_name_is_sanitised_and_ignored_when_untrusted(monkeypatch):
+    monkeypatch.setattr(config, "TRUST_PROXY_HEADERS", False)
+    forged = _bare_handler(**{"X-Client": "forged-label"})
+    assert forged._client_name() == "127.0.0.1"
+
+    monkeypatch.setattr(config, "TRUST_PROXY_HEADERS", True)
+    newline = _bare_handler(**{"X-Client": "two\nlines"})
+    oversized = _bare_handler(**{"X-Client": "\x1b[2J" + "x" * 200})
+
+    assert newline._client_name() == "twolines"
+    assert len(oversized._client_name()) == 64
+    assert "\x1b" not in oversized._client_name()
+
+
+def test_refresh_log_line_stays_one_printable_line(client, server, capsys, monkeypatch):
+    base_url, deps = server
+    monkeypatch.setattr(config, "TRUST_PROXY_HEADERS", True)
+
+    response = client.post(
+        f"{base_url}/refresh",
+        headers={**AUTH, "X-Client": "bad\x1b[2Jclient"},
+        timeout=5,
+    )
+
+    assert response.status_code == 202
+    lines = [
+        ln for ln in capsys.readouterr().out.splitlines() if "refresh triggered" in ln
+    ]
+    assert len(lines) == 1
+    assert "\x1b" not in lines[0]

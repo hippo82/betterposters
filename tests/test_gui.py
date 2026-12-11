@@ -40,7 +40,7 @@ from app import (
 )
 from app.posters import options_hash
 
-from tests.support import fetch_all
+from tests.support import StubSocket, fetch_all
 
 SECRET_KEY = "real-api-key"
 HDR = {"X-Requested-With": "betterposters-gui"}
@@ -3186,3 +3186,70 @@ def test_downloading_a_snapshot_logs_its_name(client, gui_server, db_path, caplo
         for record in caplog.records
     )
     assert SECRET_KEY not in caplog.text
+
+
+# --- security review F-03: socket timeout and a bounded connection count ---
+
+
+def test_gui_handler_sets_a_socket_timeout():
+    assert gui.GuiHandler.timeout == 10
+
+
+def test_gui_server_refuses_connections_beyond_the_cap(monkeypatch):
+    httpd = gui.BoundedThreadingHTTPServer(
+        ("127.0.0.1", 0), gui.GuiHandler, max_connections=2
+    )
+    started = []
+    monkeypatch.setattr(
+        http.server.ThreadingHTTPServer,
+        "process_request",
+        lambda self, request, address: started.append(request),
+    )
+    try:
+        first, second = StubSocket(), StubSocket()
+        httpd.process_request(first, ("127.0.0.1", 1))
+        httpd.process_request(second, ("127.0.0.1", 2))
+
+        refused = StubSocket()
+        httpd.process_request(refused, ("127.0.0.1", 3))
+
+        assert started == [first, second]
+        assert refused.sent.startswith(b"HTTP/1.0 503")
+        assert refused.closed is True
+
+        httpd.shutdown_request(first)
+        third = StubSocket()
+        httpd.process_request(third, ("127.0.0.1", 4))
+        assert started == [first, second, third]
+    finally:
+        httpd.server_close()
+
+
+# --- security review F-06: the console cannot be framed and is not sniffed ---
+
+_FRAMING_HEADERS = {
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param("/", id="spa-index"),
+        pytest.param("/api/status", id="json"),
+        pytest.param("/api/preview/unknown/x", id="preview-404"),
+    ],
+)
+def test_every_response_carries_the_browser_defence_headers(
+    client, gui_server, tmp_path, path
+):
+    (tmp_path / "index.html").write_text("<div id=root>")
+    gui_server.deps.dist_dir = str(tmp_path)
+
+    response = client.get(f"{gui_server.url}{path}", timeout=5)
+
+    for name, value in _FRAMING_HEADERS.items():
+        assert response.headers[name] == value, name
+    assert "frame-ancestors 'none'" in response.headers["Content-Security-Policy"]
+    assert response.headers["Referrer-Policy"] == "no-referrer"

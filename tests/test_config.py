@@ -25,6 +25,7 @@ _CONFIG_ENV_VARS = (
     "API_STATUS_RATE_LIMIT",
     "AUTH_FAIL_LIMIT",
     "AUTH_LOCKOUT_MINUTES",
+    "TRUST_PROXY_HEADERS",
     "GUI_PORT",
     "GUI_BIND",
     "GUI_DIST",
@@ -86,3 +87,18 @@ def test_gui_bind_defaults_to_loopback(monkeypatch, tmp_path):
     # no auth and a client-controlled Host header: a LAN-reachable default
     # would be readable with `curl -H 'Host: localhost'`.
     assert _reload(monkeypatch, tmp_path).GUI_BIND == "127.0.0.1"
+
+
+@pytest.mark.parametrize("value", ["1", "true", "TRUE", "yes", "on"])
+def test_trust_proxy_headers_truthy_values(monkeypatch, tmp_path, value):
+    assert _reload(monkeypatch, tmp_path, TRUST_PROXY_HEADERS=value).TRUST_PROXY_HEADERS
+
+
+@pytest.mark.parametrize("value", ["", "0", "false", "no", "off", "nonsense"])
+def test_trust_proxy_headers_defaults_to_off(monkeypatch, tmp_path, value):
+    # An unrecognised value must not enable a control: the forwarded headers
+    # are client-controlled unless a proxy replaces them.
+    assert (
+        _reload(monkeypatch, tmp_path, TRUST_PROXY_HEADERS=value).TRUST_PROXY_HEADERS
+        is False
+    )

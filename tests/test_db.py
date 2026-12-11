@@ -1,7 +1,7 @@
 """Tests for app.db: schema creation, migration and aggregates."""
 
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 
 from app import config, db
 
@@ -185,3 +185,63 @@ def test_list_items_filters_and_paginates(db_path):
         conn, offset=2, limit=10, q=None, type_=None, state="all"
     )
     assert total == 3 and [r["item_id"] for r in rows] == ["1"]
+
+
+def test_log_api_request_prunes_rows_older_than_the_retention_horizon(
+    db_path, monkeypatch
+):
+    """``api_stats`` is written by an unauthenticated surface, so it ages out."""
+    recent = datetime.now(timezone.utc).isoformat()
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(db.API_STATS_SCHEMA)
+        conn.execute(
+            """
+            INSERT INTO api_stats (endpoint, method, status, count, updated_at)
+            VALUES ('/refresh', 'POST', 202, 99, '2020-01-01T00:00:00+00:00')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO api_stats (endpoint, method, status, count, updated_at)
+            VALUES ('/status', 'GET', 200, 7, ?)
+            """,
+            (recent,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    # a fresh process would prune on its first write; the fixture's clock must
+    # not be advanced by a request this test does not make
+    monkeypatch.setattr(db, "_stats_last_prune", 0.0)
+
+    db.log_api_request("/metrics", "GET", 200)
+
+    rows = fetch_all(db_path, "SELECT endpoint, count FROM api_stats ORDER BY endpoint")
+    assert ("/refresh", 99) not in rows
+    assert ("/metrics", 1) in rows
+    assert ("/status", 7) in rows
+
+
+def test_log_api_request_skips_the_prune_within_the_hour(db_path, monkeypatch):
+    """The retention check is hourly state, not a scan on every write."""
+    monkeypatch.setattr(db, "_stats_last_prune", float("inf"))
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(db.API_STATS_SCHEMA)
+        conn.execute(
+            """
+            INSERT INTO api_stats (endpoint, method, status, count, updated_at)
+            VALUES ('/refresh', 'POST', 202, 1, '2020-01-01T00:00:00+00:00')
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    db.log_api_request("/status", "GET", 200)
+
+    assert fetch_all(
+        db_path, "SELECT count FROM api_stats WHERE endpoint = '/refresh'"
+    ) == [(1,)]

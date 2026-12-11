@@ -16,7 +16,12 @@ BACKUP_DIR = os.getenv("BACKUP_DIR", "")
 POSTER_LANG = os.getenv("POSTER_LANG", "en")
 # also refresh Season posters with their series poster (home screen shows
 # season covers for series, e.g. "Recently Added")
-UPDATE_SEASONS = os.getenv("UPDATE_SEASONS", "true").lower() not in ("0", "false", "no", "")
+UPDATE_SEASONS = os.getenv("UPDATE_SEASONS", "true").lower() not in (
+    "0",
+    "false",
+    "no",
+    "",
+)
 IDS_CHUNK = 100
 RUN_INTERVAL_MINUTES = int(os.getenv("RUN_INTERVAL_MINUTES", "0") or 0)
 # number of threads used to check btttr.cc ETags in parallel
@@ -40,6 +45,16 @@ API_GLOBAL_REFRESH_LIMIT = int(os.getenv("API_GLOBAL_REFRESH_LIMIT", "20") or 20
 API_STATUS_RATE_LIMIT = int(os.getenv("API_STATUS_RATE_LIMIT", "30") or 30)
 AUTH_FAIL_LIMIT = int(os.getenv("AUTH_FAIL_LIMIT", "5") or 5)
 AUTH_LOCKOUT_MINUTES = int(os.getenv("AUTH_LOCKOUT_MINUTES", "10") or 10)
+# Believe CF-Connecting-IP / X-Forwarded-For when deriving a client's identity
+# for the per-client rate limits and the auth lockout. Off by default: unless a
+# reverse proxy in front replaces those headers, the client picks its own key
+# and can evade every per-client limit with one header per request.
+TRUST_PROXY_HEADERS = os.getenv("TRUST_PROXY_HEADERS", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 
 # --- Web GUI ("" = GUI disabled) ---
 GUI_PORT = os.getenv("GUI_PORT", "")

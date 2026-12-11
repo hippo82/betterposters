@@ -106,6 +106,17 @@ def reset_token_throttle():
     tokens._last_used_writes.clear()
 
 
+@pytest.fixture(autouse=True)
+def reset_api_stats_retention(monkeypatch):
+    """``db`` prunes ``api_stats`` at most once an hour per process.
+
+    The timestamp is process state, so a test that seeds an old row would be
+    decided by whatever an earlier test happened to write. Reset it before every
+    test, as a fresh process would have it.
+    """
+    monkeypatch.setattr(db, "_stats_last_prune", 0.0)
+
+
 @pytest.fixture
 def token_store(db_path, monkeypatch):
     """An empty token store on the test database, created as ``main()`` does.

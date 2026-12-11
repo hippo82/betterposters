@@ -3,8 +3,9 @@
 import logging
 import os
 import sqlite3
+import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 
 from . import config
@@ -453,11 +454,38 @@ def log_api_request(endpoint, method, status):
                 """,
                 (endpoint, method, status, datetime.now(timezone.utc).isoformat()),
             )
+            _prune_api_stats(conn)
             conn.commit()
         finally:
             conn.close()
     except sqlite3.Error:
         pass
+
+
+# ``api_stats`` is written by an unauthenticated surface, so it needs a horizon.
+# Pruning happens on write, at most once an hour per process: the table is an
+# aggregate nobody joins, and paying for a scan on every request would just move
+# the cost from disk to CPU.
+_STATS_RETENTION_DAYS = 30
+_STATS_PRUNE_INTERVAL = 3600.0
+_stats_last_prune = 0.0
+
+
+def _prune_api_stats(conn):
+    """Drop aggregates older than the retention horizon (best effort).
+
+    Called inside the writer's transaction, so a failure rolls back with the
+    write it accompanied; the timestamp is only advanced once the statement ran.
+    """
+    global _stats_last_prune
+    now = time.monotonic()
+    if now - _stats_last_prune < _STATS_PRUNE_INTERVAL:
+        return
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(days=_STATS_RETENTION_DAYS)
+    ).isoformat()
+    conn.execute("DELETE FROM api_stats WHERE updated_at < ?", (cutoff,))
+    _stats_last_prune = now
 
 
 def save_poster(

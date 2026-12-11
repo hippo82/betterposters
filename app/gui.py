@@ -104,6 +104,27 @@ _BUILD_HINT = (
     "(default: gui_dist next to main.py).\n"
 )
 
+# Browser defences on every console response (F-06). ``frame-ancestors`` and
+# ``X-Frame-Options`` stop a page from framing the console and UI-redressing the
+# operator into clicking a real control; ``nosniff`` stops a type sniff away
+# from the declared type; ``Referrer-Policy`` keeps a console URL out of any
+# outbound referrer. The inline style allowance is what Tailwind's injected
+# stylesheet needs; no route serves inline script.
+_SECURITY_HEADERS = {
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": (
+        "default-src 'self'; img-src 'self' data:; "
+        "style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; "
+        "base-uri 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+# Concurrent handler threads the console may run. It is loopback-only, but a
+# local page can still open sockets, and a socket that never completes its
+# request would otherwise hold a thread for ever (slowloris).
+_MAX_CONNECTIONS = 32
+
 _PREVIEW_TIMEOUT = 5.0  # connect, and each read
 # Wall clock for one preview. A per-read timeout starts again on every byte, so a
 # trickle would hold a handler thread indefinitely; this deadline is checked per
@@ -930,6 +951,9 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
     # and "what Python is this" is a free fingerprinting hint for nobody's
     # benefit.
     sys_version = ""
+    # A peer that opens a socket and sends a partial request line cannot pin a
+    # handler thread for ever (``StreamRequestHandler.setup`` applies this).
+    timeout = 10
 
     @property
     def deps(self) -> GuiDeps:
@@ -940,6 +964,19 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         # would feed itself back into the log buffer (the stderr tee files it
         # as ERROR) and turn the log view into noise.
         return
+
+    def _send_security_headers(
+        self, extra_headers: dict[str, str] | None = None
+    ) -> None:
+        """Emit the console's browser-defence headers, the caller winning.
+
+        A caller may carry a stricter value (the preview route sends
+        ``default-src 'none'``); merging keeps each header on the wire once.
+        """
+        headers = dict(_SECURITY_HEADERS)
+        headers.update(extra_headers or {})
+        for name, value in headers.items():
+            self.send_header(name, value)
 
     def _send(
         self,
@@ -963,8 +1000,7 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        for name, value in (extra_headers or {}).items():
-            self.send_header(name, value)
+        self._send_security_headers(extra_headers)
         self.end_headers()
         self.wfile.write(body)
 
@@ -972,6 +1008,7 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         """A bodiless response (204); a 204 must not carry a JSON payload."""
         self.send_response(code)
         self.send_header("Content-Length", "0")
+        self._send_security_headers()
         self.end_headers()
 
     def _guard(self) -> bool:
@@ -1337,7 +1374,7 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(size))
             self.send_header("Content-Disposition", f'attachment; filename="{name}"')
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
+            self._send_security_headers()
             self.end_headers()
             try:
                 shutil.copyfileobj(handle, self.wfile, _DOWNLOAD_CHUNK)
@@ -1676,17 +1713,80 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
     do_PUT = do_OPTIONS = do_HEAD = do_TRACE = _method_not_allowed
 
 
+class BoundedThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    """A threaded server that refuses connections beyond a fixed cap.
+
+    Mirrors the API's server (``app/api.py``): ``ThreadingHTTPServer`` starts one
+    thread per connection with no upper bound, so sockets that never finish a
+    request would hold threads until the process is out of them. The semaphore is
+    taken before the thread is spawned and released when the connection closes,
+    so it counts connections; anything over the cap gets a ``503`` and is closed.
+    """
+
+    def __init__(self, *args, max_connections=_MAX_CONNECTIONS, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.max_connections = max_connections
+        self._slots = threading.Semaphore(max_connections)
+        # ``id(request)`` of the sockets holding a slot: ``shutdown_request`` is
+        # also reached for connections that never acquired one.
+        self._slot_lock = threading.Lock()
+        self._held_slots = set()
+
+    def _try_acquire_slot(self, request):
+        if not self._slots.acquire(blocking=False):
+            return False
+        with self._slot_lock:
+            self._held_slots.add(id(request))
+        return True
+
+    def process_request(self, request, client_address):
+        if not self._try_acquire_slot(request):
+            self._refuse(request)
+            return
+        super().process_request(request, client_address)
+
+    def shutdown_request(self, request):
+        try:
+            super().shutdown_request(request)
+        finally:
+            with self._slot_lock:
+                held = id(request) in self._held_slots
+                self._held_slots.discard(id(request))
+            if held:
+                self._slots.release()
+
+    def _refuse(self, request):
+        """Answer a connection over the cap with a 503 and close it."""
+        body = b'{"error": "server busy"}'
+        response = (
+            b"HTTP/1.0 503 Service Unavailable\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+            b"Connection: close\r\n\r\n" + body
+        )
+        try:
+            request.sendall(response)
+        except OSError:
+            # the peer is already gone; there is nobody left to tell
+            pass
+        finally:
+            try:
+                request.close()
+            except OSError:
+                pass
+
+
 def start_gui_server(
     deps: GuiDeps,
     port: int | str | None = None,
     bind: str | None = None,
-) -> http.server.ThreadingHTTPServer:
+) -> BoundedThreadingHTTPServer:
     """Start the GUI handler on a daemon thread and print the listen line."""
     value = port if port is not None else config.GUI_PORT
     if value in (None, ""):
         raise ValueError("GUI port is not configured")
     address = bind or config.GUI_BIND
-    server = http.server.ThreadingHTTPServer((address, int(value)), GuiHandler)
+    server = BoundedThreadingHTTPServer((address, int(value)), GuiHandler)
     server.deps = deps
     thread = threading.Thread(
         target=server.serve_forever,

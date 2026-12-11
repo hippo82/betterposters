@@ -56,6 +56,29 @@ class FakeSession:
         return self._next(self._post_responses, "POST", url, kwargs)
 
 
+class StubSocket:
+    """The two methods ``BaseServer`` calls on a connection, for cap tests.
+
+    A test of the connection cap must not need 33 real sockets, so the server's
+    ``process_request`` is driven with this stand-in instead: it records what the
+    server wrote before closing it.
+    """
+
+    def __init__(self):
+        self.sent = b""
+        self.closed = False
+        self.shutdowns = []
+
+    def sendall(self, data):
+        self.sent += data
+
+    def shutdown(self, how):
+        self.shutdowns.append(how)
+
+    def close(self):
+        self.closed = True
+
+
 def fetch_all(path, sql, params=()):
     conn = sqlite3.connect(path)
     try:
