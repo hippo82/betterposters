@@ -16,7 +16,8 @@ Routes (all guarded by the ``Host`` allowlist, except ``/health``):
   GET /api/tokens    the token list, without hashes
   POST /api/tokens   issue a token; the plaintext is returned once (custom header)
   DELETE /api/tokens/{id}  revoke one token, 204 (custom header required)
-  GET /api/info      public URLs, versions, masked curl examples, API on/off
+  GET /api/info      public URLs, versions, masked curl examples, the endpoint
+                     catalog (method, path, summary, auth, example), API on/off
   POST /api/backup   snapshot the database now, keep the newest five (custom header)
   GET /api/backups   the snapshot list (a bare array), newest first
   GET /api/backups/{name}  download one snapshot, as an attachment
@@ -94,6 +95,9 @@ _PROBE_TIMEOUT = 5.0
 _MAX_PROBE_REDIRECTS = 3
 _PROBE_REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _MASKED_TOKEN = "<token>"
+# The health route answers loopback only, so its example cannot use the public
+# API base: it names the placeholder the reader replaces with their own port.
+_API_PORT_PLACEHOLDER = "<API_PORT>"
 _BUILD_HINT = (
     "The web GUI has not been built.\n"
     "Run `pnpm --dir web build` and point GUI_DIST at its output "
@@ -455,6 +459,69 @@ def _public_api_url(host: str, scheme: str) -> str:
 def _curl_example(base: str, endpoint: str, *, post: bool = False) -> str:
     method = "-X POST " if post else ""
     return f'curl -s {method}-H "X-API-Token: {_MASKED_TOKEN}" {base}{endpoint}'
+
+
+def _endpoint_catalog(base: str) -> list[dict[str, Any]]:
+    """The public API, one machine-readable row per endpoint, in a fixed order.
+
+    ``base`` is the address ``_public_api_url`` resolved for this request, so a
+    deployment behind a proxy publishes the same URLs the existing
+    ``curl_examples`` already do - and, when ``API_PORT`` is unset, the GUI host
+    still yields a coherent (if not reachable) example rather than a missing key.
+
+    ``/health`` is the exception: it answers loopback requests only, so pointing
+    its example at the public base would describe a call that gets a 403. It
+    carries the ``API_PORT`` placeholder the reader fills in instead.
+
+    The rate-limit figures in the summaries are read from ``settings.current()``
+    - the live snapshot a request is served with - and never from ``config``,
+    which only seeds the row: an operator who lowered a limit in the GUI must see
+    the number the API actually enforces.
+
+    ``Any`` is the JSON value type: every row is a flat ``str | bool`` mapping the
+    SPA prints as-is, and a typed structure would only be a second schema to keep
+    in step with ``app/api.py``.
+    """
+    cfg = settings.current()
+    status_limit = f"{cfg.api_status_rate_limit} requests/min per client"
+    return [
+        {
+            "method": "GET",
+            "path": "/health",
+            "summary": "Docker healthcheck; loopback only",
+            "auth": "none (loopback only)",
+            "rate_limited": False,
+            "example": f"curl -s http://127.0.0.1:{_API_PORT_PLACEHOLDER}/health",
+        },
+        {
+            "method": "GET",
+            "path": "/status",
+            "summary": f"Last run summary, per type, with progress; {status_limit}",
+            "auth": "token",
+            "rate_limited": True,
+            "example": _curl_example(base, "/status"),
+        },
+        {
+            "method": "GET",
+            "path": "/metrics",
+            "summary": f"Prometheus text exposition; {status_limit}",
+            "auth": "token",
+            "rate_limited": True,
+            "example": _curl_example(base, "/metrics"),
+        },
+        {
+            "method": "POST",
+            "path": "/refresh",
+            "summary": (
+                "Trigger an ETag-based update; 202 when accepted, 202 already "
+                f"running; {cfg.api_rate_limit} requests/min per client, "
+                f"{cfg.api_global_refresh_limit} requests/min in total"
+            ),
+            "auth": "token",
+            "rate_limited": True,
+            "example": _curl_example(base, "/refresh", post=True),
+        },
+    ]
 
 
 def _strip_port(host: str) -> str:
@@ -1171,6 +1238,11 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         API exists only when ``API_PORT`` is set. Without it the addresses and
         examples below would describe an endpoint nothing listens on, so the SPA
         shows the "set API_PORT" hint instead of printing them.
+
+        ``endpoints`` is the machine-readable catalog behind that same address:
+        the SPA lists every route with its auth and rate-limit facts, and it is
+        returned whether or not the API is enabled, because the decision to show
+        or hide it belongs to the console, not to this handler.
         """
         host = self.headers.get("Host") or ""
         scheme = _request_scheme(self.headers.get("X-Forwarded-Proto"))
@@ -1188,6 +1260,7 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
                     "metrics": _curl_example(api_url, "/metrics"),
                     "refresh": _curl_example(api_url, "/refresh", post=True),
                 },
+                "endpoints": _endpoint_catalog(api_url),
             },
         )
 

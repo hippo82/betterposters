@@ -1982,6 +1982,67 @@ def test_info_uses_public_api_url_and_masks_the_token(
     assert created["token"] not in response.text
 
 
+def test_info_publishes_the_endpoint_catalog(client, gui_server, monkeypatch):
+    monkeypatch.setattr(config, "PUBLIC_API_URL", "")
+    monkeypatch.setattr(config, "API_PORT", "9123")
+
+    body = client.get(f"{gui_server.url}/api/info", timeout=5).json()
+    endpoints = body["endpoints"]
+
+    # the console renders the list in this order, so the order is the contract
+    assert [(row["method"], row["path"]) for row in endpoints] == [
+        ("GET", "/health"),
+        ("GET", "/status"),
+        ("GET", "/metrics"),
+        ("POST", "/refresh"),
+    ]
+    for row in endpoints:
+        assert set(row) == {
+            "method",
+            "path",
+            "summary",
+            "auth",
+            "rate_limited",
+            "example",
+        }
+        # the token is a placeholder, never a secret, and only where one is needed
+        assert ("<token>" in row["example"]) is (row["auth"] == "token")
+    assert endpoints[0]["auth"] == "none (loopback only)"
+    assert endpoints[0]["rate_limited"] is False
+    # /health is loopback only, so its example never names the public base
+    assert endpoints[0]["example"] == "curl -s http://127.0.0.1:<API_PORT>/health"
+    assert all(row["rate_limited"] is True for row in endpoints[1:])
+    for row in endpoints[1:]:
+        assert "http://127.0.0.1:9123" in row["example"]
+        assert "X-API-Token: <token>" in row["example"]
+    assert endpoints[3]["example"].startswith("curl -s -X POST")
+
+
+def test_endpoint_catalog_prints_the_live_rate_limits(
+    client, gui_server, monkeypatch, live_settings
+):
+    # config only seeds the row; the catalog must follow the snapshot a request
+    # is served with, so the two are given different numbers on purpose
+    monkeypatch.setattr(config, "API_RATE_LIMIT", 5)
+    monkeypatch.setattr(config, "API_GLOBAL_REFRESH_LIMIT", 20)
+    monkeypatch.setattr(config, "API_STATUS_RATE_LIMIT", 30)
+    live_settings(
+        api_rate_limit=7,
+        api_global_refresh_limit=11,
+        api_status_rate_limit=13,
+    )
+
+    endpoints = client.get(f"{gui_server.url}/api/info", timeout=5).json()["endpoints"]
+    summaries = {row["path"]: row["summary"] for row in endpoints}
+
+    assert "13 requests/min per client" in summaries["/status"]
+    assert "13 requests/min per client" in summaries["/metrics"]
+    assert "7 requests/min per client" in summaries["/refresh"]
+    assert "11 requests/min in total" in summaries["/refresh"]
+    for stale in ("5 requests", "20 requests", "30 requests"):
+        assert all(stale not in summary for summary in summaries.values())
+
+
 def test_info_falls_back_to_the_request_host_and_api_port(
     client, gui_server, monkeypatch
 ):
