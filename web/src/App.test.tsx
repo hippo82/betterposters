@@ -36,6 +36,42 @@ const INFO_PAYLOAD = {
     refresh:
       'curl -s -X POST -H "X-API-Token: <token>" http://127.0.0.1:9123/refresh',
   },
+  endpoints: [
+    {
+      method: "GET",
+      path: "/health",
+      summary: "Docker healthcheck; loopback only",
+      auth: "none (loopback only)",
+      rate_limited: false,
+      example: "curl -s http://127.0.0.1:<API_PORT>/health",
+    },
+    {
+      method: "GET",
+      path: "/status",
+      summary: "Last run summary; 30 requests/min per client",
+      auth: "token",
+      rate_limited: true,
+      example: 'curl -s -H "X-API-Token: <token>" http://127.0.0.1:9123/status',
+    },
+    {
+      method: "GET",
+      path: "/metrics",
+      summary: "Prometheus text exposition; 30 requests/min per client",
+      auth: "token",
+      rate_limited: true,
+      example:
+        'curl -s -H "X-API-Token: <token>" http://127.0.0.1:9123/metrics',
+    },
+    {
+      method: "POST",
+      path: "/refresh",
+      summary: "Trigger an ETag-based update; 5 requests/min per client",
+      auth: "token",
+      rate_limited: true,
+      example:
+        'curl -s -X POST -H "X-API-Token: <token>" http://127.0.0.1:9123/refresh',
+    },
+  ],
 };
 
 const SETTINGS_PAYLOAD = {

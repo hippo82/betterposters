@@ -194,6 +194,19 @@ export interface BackupEntry {
   created_at: string;
 }
 
+/** One row of the public API catalog `GET /api/info` publishes, in a fixed
+ * order. `summary` carries the live rate-limit figures the API enforces. */
+export interface ApiEndpoint {
+  method: string;
+  path: string;
+  summary: string;
+  /** `"token"`, or `"none (loopback only)"` for `/health`. */
+  auth: string;
+  rate_limited: boolean;
+  /** Ready-to-run `curl` command; the token is masked as `<token>`. */
+  example: string;
+}
+
 /** The public API's addresses and the `curl` strings `GET /api/info` builds.
  *
  * `api_enabled` is false when the deployment has no `API_PORT`: the API is then
@@ -211,6 +224,9 @@ export interface ApiInfo {
     metrics: string;
     refresh: string;
   };
+  /** Every public route, whether or not `api_enabled` is true: the console
+   * decides what to show. */
+  endpoints: ApiEndpoint[];
 }
 
 interface RequestOptions {
