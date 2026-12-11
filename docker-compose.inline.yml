@@ -26,12 +26,30 @@ services:
       # by /api/info. Empty = derived from the request Host.
       PUBLIC_API_URL: ${PUBLIC_API_URL:-}
     ports:
-      - "8080:8080"
+      # Loopback only: a reverse proxy on this host reaches the API on
+      # 127.0.0.1, which is the intended path (the API itself serves plain
+      # HTTP). Publishing it on the LAN or WAN is a deliberate change to this
+      # mapping, and it should then sit behind a TLS terminator.
+      - "127.0.0.1:${API_PORT:-8080}:8080"
       # Host-only: the GUI has no authentication.
       - "127.0.0.1:8081:8081"
     volumes:
       - ./data:/app/data
     restart: unless-stopped
+    # Harden the runtime. `cap_drop: ALL` removes the default capability set;
+    # the three added back are the ones entrypoint.py needs while it still
+    # runs as root - chown the data directory to PUID:PGID, then setgid and
+    # setuid to it. A bare `cap_drop: ALL` makes startup fail with EPERM in
+    # os.setgid, so do not "simplify" this block.
+    # No `read_only`: the app writes the database, backups and __pycache__.
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - "ALL"
+    cap_add:
+      - "CHOWN"
+      - "SETGID"
+      - "SETUID"
     healthcheck:
       # tries 8080 (API) and then 8081 (GUI): either one may be off
       test: ["CMD", "python", "/app/healthcheck.py"]

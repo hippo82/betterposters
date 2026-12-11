@@ -14,7 +14,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: pip install pytest requests python-dotenv
+      # Pinned to the versions uv.lock resolves, so a CI run and a local
+      # `uv venv` use the same runtime code.
+      - run: pip install pytest==9.2.0 requests==2.34.2 python-dotenv==1.2.3
       - run: pytest -q
 
   web:
@@ -25,6 +27,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
         with:
+          # Must match `packageManager` in web/package.json.
           version: 10.34.9
       - uses: actions/setup-node@v4
         with:

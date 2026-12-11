@@ -284,6 +284,35 @@ upload) for the item fails; the failure shows in the row's state and error
 detail instead. Only a run that aborts before that write — no library list, or
 no tag fetch — leaves the table as it was, and such a run skips pruning too.
 
+## Security notes
+
+- **The API is published on host loopback only** (`127.0.0.1:${API_PORT:-8080}:8080`
+  in both compose files): a reverse proxy on the same host reaches it on
+  `127.0.0.1`, which is the intended path. The API itself serves plain HTTP, so
+  putting it on the LAN or WAN means deliberately changing that mapping — and
+  then it belongs behind a TLS terminator. A proxy running in its own container
+  should share a Docker network with this service instead of re-publishing the
+  port on the host.
+- **The container is hardened at runtime**: `security_opt:
+  no-new-privileges:true` means a setuid binary inside the container cannot
+  raise privileges, and `cap_drop: ALL` removes the default capability set.
+  `CHOWN`, `SETGID` and `SETUID` are added back because the entrypoint starts as
+  root, chowns `data/` to `PUID:PGID` and only then drops to it — without them
+  the container exits at startup with `EPERM`. The root filesystem stays
+  writable on purpose: the app writes the database, its backups and
+  `__pycache__`.
+- **`TRUST_PROXY_HEADERS` (default `false`)`: set it to `true` only when a
+  reverse proxy you control sets `CF-Connecting-IP` / `X-Forwarded-For` on
+  every request.** With the header trusted, a client that can reach the API
+  directly can send a unique value per request and get a fresh rate-limit
+  bucket each time, so the per-client limits and the failed-attempt lockout
+  stop doing anything. The build at this revision reads the header
+  unconditionally and does not consult the variable yet, so until it does,
+  keep the API on loopback (above).
+- **`.env` holds the API token and the Jellyfin key — keep it `0600`**
+  (`chmod 600 .env`). A world-readable `.env` hands both credentials to every
+  account on the host, which is exactly what `0600` on the database prevents.
+
 ## Project layout
 
 | File                            | Purpose                                            |
@@ -321,8 +350,9 @@ On a fresh clone `--no-sync` is harmless — there is no project environment to
 sync. It is passed so that running from a directory that holds the local,
 gitignored `pyproject.toml` avoids a resolve/sync against that manifest, which
 needs the registry and can rewrite the venv. CI
-(`.github/workflows/tests.yml`) runs `pip install pytest requests python-dotenv`
-followed by `pytest -q` on every push and pull request.
+(`.github/workflows/tests.yml`) installs the pinned `pytest`, `requests` and
+`python-dotenv` versions the lockfile resolves, then runs `pytest -q` on every
+push and pull request.
 
 ## Acknowledgments
 
