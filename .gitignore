@@ -21,6 +21,9 @@ force_update.py
 uv.lock
 pyproject.toml
 
+# Design documents (kept out of the public repo; the files stay on disk)
+docs/
+
 # Python
 __pycache__/
 *.py[cod]

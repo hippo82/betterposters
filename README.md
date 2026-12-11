@@ -380,7 +380,6 @@ no tag fetch — leaves the table as it was, and such a run skips pruning too.
 | `app/api.py`                    | Optional REST API (loaded when `API_PORT` is set) |
 | `app/gui.py`                    | Web GUI server (loaded when `GUI_PORT` is set)    |
 | `tests/`                        | pytest suite, one file per module; offline        |
-| `docs/`                         | Design documents, implementation plans, security review |
 | `web/`                          | GUI sources (Vite + React); built into `gui_dist/` |
 | `Dockerfile`                    | Container image definition                         |
 | `entrypoint.py`                 | Container entrypoint: chown `data/`, drop to `PUID:PGID`, run `main.py` |
@@ -390,19 +389,6 @@ no tag fetch — leaves the table as it was, and such a run skips pruning too.
 | `.github/workflows/docker.yml`  | Builds & pushes the image to GHCR on every push    |
 | `.github/workflows/tests.yml`   | Runs the test suite on push and pull request       |
 | `.env.example`                  | Template for `.env`                                |
-
-## Documentation
-
-- `docs/specs/` — design documents: the console
-  (`2026-12-07-gui-design.md`), the test suite
-  (`2026-12-07-test-suite-design.md`) and phase 2, runtime configuration
-  (`2026-12-10-faza2-design.md`).
-- `docs/plans/` — the task-level implementation plans that go with them.
-- `docs/security/2026-12-11-security-review.md` — the defensive review of
-  `main` at `5f86ac5`: threat model, findings F-01 to F-12, accepted risks and
-  the recommended actions. Its *Remediation status* section records how each
-  finding was closed after the fixes in `d21d26d` and `9ea8b12`; check the named
-  code before acting on an older finding.
 
 ## Tests
 
