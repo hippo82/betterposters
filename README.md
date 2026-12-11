@@ -396,7 +396,7 @@ Two suites, both offline: the Python tests replace the Jellyfin and btttr.cc
 clients with fakes, and the SPA tests run in jsdom, so neither needs a network,
 a Jellyfin server or a container.
 
-**Python — 665 tests.** From a fresh clone, which has no virtual environment
+**Python — 668 tests.** From a fresh clone, which has no virtual environment
 and no published project manifest:
 
 ```bash
