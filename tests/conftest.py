@@ -113,8 +113,13 @@ def reset_api_stats_retention(monkeypatch):
     The timestamp is process state, so a test that seeds an old row would be
     decided by whatever an earlier test happened to write. Reset it before every
     test, as a fresh process would have it.
+
+    The sentinel is ``-inf`` rather than ``0.0``: ``monotonic()`` counts from an
+    arbitrary origin, so on a freshly booted CI runner ``now - 0.0`` is smaller
+    than the interval and the prune would be skipped. ``-inf`` is "never pruned"
+    no matter where the clock starts.
     """
-    monkeypatch.setattr(db, "_stats_last_prune", 0.0)
+    monkeypatch.setattr(db, "_stats_last_prune", float("-inf"))
 
 
 @pytest.fixture

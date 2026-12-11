@@ -212,8 +212,10 @@ def test_log_api_request_prunes_rows_older_than_the_retention_horizon(
     finally:
         conn.close()
     # a fresh process would prune on its first write; the fixture's clock must
-    # not be advanced by a request this test does not make
-    monkeypatch.setattr(db, "_stats_last_prune", 0.0)
+    # not be advanced by a request this test does not make. A sentinel of -inf
+    # is "never pruned" regardless of where time.monotonic() starts, so the test
+    # does not depend on host uptime the way 0.0 did on a freshly booted runner.
+    monkeypatch.setattr(db, "_stats_last_prune", float("-inf"))
 
     db.log_api_request("/metrics", "GET", 200)
 
