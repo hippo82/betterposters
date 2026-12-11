@@ -616,6 +616,31 @@ materially reduces risk.
 
 ---
 
+## 7. Remediation status
+
+Recorded after the fixes below; check the named code before relying on a row.
+
+| ID | Severity | Status | Where fixed |
+| --- | --- | --- | --- |
+| F-01 | HIGH | Fixed | `9ea8b12` — `TRUST_PROXY_HEADERS` (default off), `_header_text` rejects control characters and caps at 64, `_auth_failures` pruned and bounded at `_STORE_MAX_KEYS` |
+| F-02 | MEDIUM | Fixed | `9ea8b12` — `_STATS_ENDPOINTS` allowlist, endpoint clamped to 64 characters, 30-day prune in `_prune_api_stats` |
+| F-03 | MEDIUM | Fixed | `9ea8b12` — `timeout = 10` on the handler, `BoundedThreadingHTTPServer` capped at `_MAX_CONNECTIONS = 32` and answers 503 over the cap |
+| F-04 | MEDIUM | Fixed | `d21d26d` — compose publishes `127.0.0.1:${API_PORT:-8080}:8080`, adds `no-new-privileges` and `cap_drop: ALL` (CHOWN/SETGID/SETUID added back for the entrypoint) |
+| F-05 | LOW | Fixed | `9ea8b12` — `log_request` logs the path without the query string, clamped by `_header_text` |
+| F-06 | LOW | Fixed | `9ea8b12` — `_SECURITY_HEADERS` on every console response (`X-Frame-Options: DENY`, CSP with `frame-ancestors 'none'`, `Referrer-Policy: no-referrer`) |
+| F-07 | LOW | Partial | `d21d26d` pins the Python dependencies in CI and pnpm 10.34.9; the base images (`node:24-alpine`, `python:3.13-slim`) and the GitHub Actions still float by tag |
+| F-08 | LOW | Accepted risk | Documented in the README ("The console has no authentication, by design; the loopback mapping is the boundary") |
+| F-09 | LOW | Partial | `d21d26d` adds `no-new-privileges` and `cap_drop: ALL` in compose; the image still has no `USER` and the entrypoint still starts as root and drops, with no `read_only` or `mem_limit` |
+| F-10 | INFO | Fixed | `9ea8b12` — `sys_version = ""` on `ApiHandler`, matching the console |
+| F-11 | INFO | Fixed | `9ea8b12` — `_client_key`/`_client_name` clamp and strip control characters through `_header_text`/`_printable` |
+| F-12 | INFO | Partial | Operator action: `.env` is `0600` on this host, and the README requires it; nothing in the repository enforces the mode |
+
+The residual items are the unpinned build inputs (F-07), the root-then-drop startup with
+incomplete runtime hardening (F-09) and the unenforced `.env` mode (F-12); the console's
+loopback exposure (F-08) remains an accepted design risk.
+
+---
+
 *Read-only review. No file was modified except this report; no container was started; no
 request was sent to the API, the console or the maintainer's Jellyfin; no secret value was
 read out or printed.*

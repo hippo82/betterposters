@@ -1,7 +1,7 @@
 # Test suite for BetterPosters — design
 
 Date: 2026-12-07
-Status: proposed (awaiting approval)
+Status: implemented
 
 ## Intent
 

@@ -400,9 +400,9 @@ no tag fetch — leaves the table as it was, and such a run skips pruning too.
 - `docs/plans/` — the task-level implementation plans that go with them.
 - `docs/security/2026-12-11-security-review.md` — the defensive review of
   `main` at `5f86ac5`: threat model, findings F-01 to F-12, accepted risks and
-  the recommended actions. It predates the fixes in `d21d26d` and `9ea8b12` and
-  does not record their status, so check a finding against the current code
-  before acting on it.
+  the recommended actions. Its *Remediation status* section records how each
+  finding was closed after the fixes in `d21d26d` and `9ea8b12`; check the named
+  code before acting on an older finding.
 
 ## Tests
 
