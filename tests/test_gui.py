@@ -2859,6 +2859,134 @@ def test_preview_routes_are_read_only(client, gui_server):
     assert response.headers["Allow"] == "GET"
 
 
+class BlockingPreviewSession:
+    """An upstream that holds every request until the test releases it.
+
+    ``in_flight`` is how many ``get`` calls are inside the session right now -
+    one open connection each, from urllib3's point of view - and ``max_in_flight``
+    its high-water mark, so a test can prove the route never fans out past its
+    bound even when the browser asks for more at once.
+    """
+
+    def __init__(self, until_in_flight):
+        self._lock = threading.Lock()
+        self._release = threading.Event()
+        self._until = until_in_flight
+        self.reached = threading.Event()
+        self.calls = 0
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    def get(self, url, **kwargs):
+        with self._lock:
+            self.calls += 1
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+            if self.in_flight >= self._until:
+                self.reached.set()
+        try:
+            # A hung upstream from the route's point of view: nothing comes back
+            # until the test has looked at the counter.
+            self._release.wait(10)
+        finally:
+            with self._lock:
+                self.in_flight -= 1
+        return PreviewResponse()
+
+    def release(self):
+        self._release.set()
+
+
+def preview_burst(url, imdb_ids):
+    """GET one poster preview per id, each on its own thread and connection.
+
+    ``requests.Session`` is not thread-safe, so every thread gets the same kind
+    of fresh client the ``client`` fixture gives a single-threaded test.
+    """
+    responses = {}
+    lock = threading.Lock()
+
+    def fetch(imdb_id):
+        session = new_client()
+        try:
+            response = session.get(f"{url}/api/preview/poster/{imdb_id}", timeout=15)
+        finally:
+            session.close()
+        with lock:
+            responses[imdb_id] = response
+
+    threads = [
+        threading.Thread(target=fetch, args=(imdb_id,), daemon=True)
+        for imdb_id in imdb_ids
+    ]
+    for thread in threads:
+        thread.start()
+    return threads, responses
+
+
+def test_the_preview_and_probe_sessions_carry_a_pool_for_a_burst():
+    """The Library tab asks for every cover on the page at once; the default is 10.
+
+    Past the pool size urllib3 discards the socket it just used instead of
+    keeping it, and logs "Connection pool is full, discarding connection" on
+    every extra request. The adapter is on both schemes, because a Jellyfin base
+    URL may be either.
+    """
+    for name in ("PREVIEW_SESSION", "PROBE_SESSION"):
+        session = getattr(gui, name)
+        for url in ("http://jellyfin.test/", "https://btttr.cc/"):
+            adapter = session.get_adapter(url)
+            assert isinstance(adapter, requests.adapters.HTTPAdapter), (name, url)
+            assert adapter._pool_maxsize == 32, (name, url)
+
+
+def test_preview_fans_out_to_at_most_eight_upstreams(client, gui_server, monkeypatch):
+    """Twelve covers at once: eight upstream, the other four wait for a slot."""
+    session = BlockingPreviewSession(until_in_flight=gui._PREVIEW_CONCURRENCY)
+    monkeypatch.setattr(gui, "PREVIEW_SESSION", session)
+    imdb_ids = [f"tt{index}" for index in range(1, 13)]
+
+    threads, responses = preview_burst(gui_server.url, imdb_ids)
+
+    try:
+        assert session.reached.wait(10), "the burst never reached the bound"
+        # still blocked, so the four extra requests are waiting on a slot rather
+        # than opening a ninth and a tenth connection to the upstream
+        assert session.in_flight == gui._PREVIEW_CONCURRENCY
+        assert session.max_in_flight == gui._PREVIEW_CONCURRENCY
+    finally:
+        session.release()
+    for thread in threads:
+        thread.join(timeout=15)
+
+    assert [response.status_code for response in responses.values()] == [200] * 12
+    assert session.calls == 12
+    assert session.max_in_flight == gui._PREVIEW_CONCURRENCY
+
+
+def test_preview_answers_503_when_every_slot_is_taken(client, gui_server, monkeypatch):
+    """A saturated upstream is refused at once, not queued behind itself."""
+    session = recording_preview_session(monkeypatch, PreviewResponse())
+    held = [
+        gui._PREVIEW_SLOTS.acquire(blocking=False)
+        for _ in range(gui._PREVIEW_CONCURRENCY)
+    ]
+    assert all(held)
+    try:
+        started = time.monotonic()
+        response = client.get(f"{gui_server.url}/api/preview/poster/tt1", timeout=10)
+        waited = time.monotonic() - started
+    finally:
+        for _ in held:
+            gui._PREVIEW_SLOTS.release()
+
+    assert response.status_code == 503
+    assert response.json() == {"error": "poster service is busy"}
+    # the slot timeout, not the upstream one: it never went near the upstream
+    assert gui._PREVIEW_SLOT_TIMEOUT <= waited < gui._PREVIEW_TIMEOUT
+    assert session.calls == []
+
+
 # --- carry-in from the Task 6 review ---------------------------------------
 
 

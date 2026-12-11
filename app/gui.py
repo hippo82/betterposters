@@ -54,6 +54,10 @@ for the browser, and a short in-memory cache of their own (the browser is not
 allowed to keep an image that a settings change has outdated). The body is read
 as a stream under a 4 MB cap and a 10 s deadline, so an upstream that answers
 with something huge, or drips it a byte at a time, costs one 502 and no memory.
+At most eight upstream fetches run at once, on a session whose connection pool
+is sized for a burst: a Library page asks for every cover it shows in one go,
+and a request that finds every slot busy is answered 503 ``busy`` rather than
+queued behind an upstream that is already saturated.
 """
 
 from __future__ import annotations
@@ -74,6 +78,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from . import backup, config, db, logbuf, posters, settings, tokens
 from .net import is_loopback
@@ -136,6 +141,14 @@ _PREVIEW_CACHE_SIZE = 64
 # Hard cap on one upstream body, enforced while streaming: past it the request is
 # abandoned, not merely kept out of the cache.
 _PREVIEW_MAX_BODY = 4 * 1024 * 1024
+# How many upstream image fetches may be in flight at once. Opening the Library
+# tab asks for every cover on the page in one burst; without a bound the console
+# would hold a socket per thumbnail and make each of them wait for the slowest
+# upstream, and urllib3 would start discarding pooled connections. A request that
+# cannot take a slot quickly is answered 503 rather than queued behind a slow
+# upstream, so the browser can retry the one image instead of stalling the page.
+_PREVIEW_CONCURRENCY = 8
+_PREVIEW_SLOT_TIMEOUT = 2.0
 # Total body bytes the cache may hold. The count and this budget both have to
 # fit; entries are dropped oldest first until they do.
 _PREVIEW_CACHE_BYTES = 32 * 1024 * 1024
@@ -179,8 +192,35 @@ _EXACT_METHODS: dict[str, str] = {
 _READ_ONLY_FALLBACK = "GET, POST"
 
 # Seams for the tests: the sessions the production routes use.
-PROBE_SESSION = requests.Session()
-PREVIEW_SESSION = requests.Session()
+#
+# Both carry a pool sized for a burst, not for the 10 requests urllib3 keeps by
+# default: the Library tab requests every cover on the page at once, and past
+# the pool size urllib3 logs "Connection pool is full, discarding connection"
+# and throws away a keep-alive socket it just used instead of reusing it. The
+# maxsize is the handler-thread ceiling for the same reason: no more requests
+# than that can be in flight, so no more sockets can be needed. The adapter is
+# mounted on both schemes, because a Jellyfin base URL may be either.
+_POOL_CONNECTIONS = _PREVIEW_CONCURRENCY * 2
+_POOL_MAXSIZE = _MAX_CONNECTIONS
+
+
+def _pooled_session() -> requests.Session:
+    """A session whose transport pool matches the console's burst."""
+    adapter = HTTPAdapter(
+        pool_connections=_POOL_CONNECTIONS, pool_maxsize=_POOL_MAXSIZE
+    )
+    session = requests.Session()
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
+
+
+PROBE_SESSION = _pooled_session()
+PREVIEW_SESSION = _pooled_session()
+# The slots every preview fetch takes (see ``_fetch_preview``). Module-level so
+# it is one budget for both routes: the browser does not ask for a poster and a
+# cover separately.
+_PREVIEW_SLOTS = threading.BoundedSemaphore(_PREVIEW_CONCURRENCY)
 
 
 class GuiDeps:
@@ -770,36 +810,51 @@ def _fetch_preview(
     The response is streamed and always closed, so an abandoned body does not
     leak a socket. Only the transport and the limits live here; the two routes
     differ in their cache key and in the words of the message.
+
+    A slot is taken before the request goes out and given back in the same
+    ``finally`` that closes the response. That bound is what keeps a page of
+    covers from becoming one socket per thumbnail: nine requests would otherwise
+    queue inside urllib3, past the pool, for as long as the slowest upstream
+    takes. A request that finds every slot busy for ``_PREVIEW_SLOT_TIMEOUT`` is
+    answered 503 at once - the console retries that one image, and the handler
+    thread is free for the next one.
     """
     deadline_at = time.monotonic() + _PREVIEW_DEADLINE
+    if not _PREVIEW_SLOTS.acquire(timeout=_PREVIEW_SLOT_TIMEOUT):
+        raise _PreviewError(503, f"{service} is busy")
     try:
-        response = PREVIEW_SESSION.get(
-            url,
-            headers=headers,
-            timeout=_PREVIEW_TIMEOUT,
-            allow_redirects=False,
-            stream=True,
-        )
-    except requests.exceptions.Timeout:
-        raise _PreviewError(502, f"{service} timed out") from None
-    except requests.exceptions.RequestException:
-        raise _PreviewError(502, f"{service} unreachable") from None
-    try:
-        if response.status_code == 404:
-            raise _PreviewError(404, missing)
-        if response.status_code != 200:
-            raise _PreviewError(502, f"{service} returned HTTP {response.status_code}")
-        content_type = _image_content_type(response.headers.get("Content-Type"))
         try:
-            body = _read_preview_body(response, deadline_at)
-        except _PreviewBodyError as exc:
-            raise _PreviewError(502, f"{service} response {exc.reason}") from None
-    except requests.exceptions.RequestException:
-        # A broken or stalled body arrives as a transport error mid-stream.
-        raise _PreviewError(502, f"{service} unreachable") from None
+            response = PREVIEW_SESSION.get(
+                url,
+                headers=headers,
+                timeout=_PREVIEW_TIMEOUT,
+                allow_redirects=False,
+                stream=True,
+            )
+        except requests.exceptions.Timeout:
+            raise _PreviewError(502, f"{service} timed out") from None
+        except requests.exceptions.RequestException:
+            raise _PreviewError(502, f"{service} unreachable") from None
+        try:
+            if response.status_code == 404:
+                raise _PreviewError(404, missing)
+            if response.status_code != 200:
+                raise _PreviewError(
+                    502, f"{service} returned HTTP {response.status_code}"
+                )
+            content_type = _image_content_type(response.headers.get("Content-Type"))
+            try:
+                body = _read_preview_body(response, deadline_at)
+            except _PreviewBodyError as exc:
+                raise _PreviewError(502, f"{service} response {exc.reason}") from None
+        except requests.exceptions.RequestException:
+            # A broken or stalled body arrives as a transport error mid-stream.
+            raise _PreviewError(502, f"{service} unreachable") from None
+        finally:
+            response.close()
+        return content_type, body
     finally:
-        response.close()
-    return content_type, body
+        _PREVIEW_SLOTS.release()
 
 
 class PreviewCache:
