@@ -1222,31 +1222,61 @@ class ProbeRecorder:
 
 
 class AuthAwareProbe:
-    """Jellyfin as it behaves: ``/System/Info/Public`` answers anyone,
-    ``/System/Info`` only for a key it knows.
+    """Jellyfin as it behaves: ``/Items`` answers any key it knows, including a
+    regular library user's; ``/System/Info`` is admin-only and refuses that same
+    key with 401; ``/System/Info/Public`` answers anyone.
 
-    A probe that targets the public endpoint therefore passes with any key,
-    which is the defect this double exists to catch: a scripted queue cannot
-    tell the two endpoints apart.
+    A key the server never issued still gets 200 from the public endpoint, so a
+    probe that authenticated there would call any string "Connected" - the
+    defect this double exists to catch.
     """
 
-    ACCEPTED = "accepted-key"
+    LIBRARY_USER = "library-user-key"
+    ACCEPTED = "accepted-key"  # an admin key: every endpoint accepts it
 
     def __init__(self):
         self.calls = []
 
     def get(self, url, **kwargs):
         self.calls.append(url)
-        if url.endswith("/System/Info/Public"):
-            return ProbeResponse(payload={"ServerName": "Public"})
-        if url.endswith("/System/Info"):
-            expected = f'MediaBrowser Token="{self.ACCEPTED}"'
-            if kwargs["headers"]["Authorization"] == expected:
+        path = url.split("?")[0]
+        authorization = kwargs["headers"].get("Authorization")
+        library_user = f'MediaBrowser Token="{self.LIBRARY_USER}"'
+        admin = f'MediaBrowser Token="{self.ACCEPTED}"'
+        if path.endswith("/System/Info/Public"):
+            return ProbeResponse(
+                payload={"ServerName": "Living Room", "Version": "10.10.3"}
+            )
+        if path.endswith("/Items"):
+            if authorization in (library_user, admin):
+                return ProbeResponse(payload={"Items": []})
+            return ProbeResponse(status_code=401)
+        if path.endswith("/System/Info"):
+            if authorization == admin:
                 return ProbeResponse(
                     payload={"ServerName": "Living Room", "Version": "10.10.3"}
                 )
             return ProbeResponse(status_code=401)
         return ProbeResponse(status_code=404)
+
+
+class ItemsRejectingProbe:
+    """``/Items`` refuses the key; ``/System/Info`` would have answered it.
+
+    A key that cannot read the library must still be rejected: the probe does
+    not special-case the admin-only endpoint by falling back to it.
+    """
+
+    def __init__(self):
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append(url)
+        if url.split("?")[0].endswith("/System/Info"):
+            return ProbeResponse(
+                payload={"ServerName": "Living Room", "Version": "10.10.3"}
+            )
+        return ProbeResponse(status_code=401)
 
 
 @contextlib.contextmanager
@@ -1477,7 +1507,8 @@ def test_the_jellyfin_probe_uses_the_stored_pair(
         jellyfin_api_key="stored-key",
     )
     recorder = ProbeRecorder(
-        ProbeResponse(payload={"ServerName": "Living Room", "Version": "10.10.3"})
+        ProbeResponse(payload={"Items": []}),
+        ProbeResponse(payload={"ServerName": "Living Room", "Version": "10.10.3"}),
     )
     monkeypatch.setattr(gui, "PROBE_SESSION", recorder)
 
@@ -1487,21 +1518,25 @@ def test_the_jellyfin_probe_uses_the_stored_pair(
 
     assert response.status_code == 200
     assert response.json() == {"ok": True, "name": "Living Room", "version": "10.10.3"}
-    (call,) = recorder.calls
-    assert call["url"] == "http://jellyfin.example/System/Info"
-    assert call["headers"]["Authorization"] == 'MediaBrowser Token="stored-key"'
-    assert call["timeout"] == 5
-    assert call["allow_redirects"] is False
+    items, public = recorder.calls
+    assert items["url"] == "http://jellyfin.example/Items?Limit=1"
+    assert items["headers"]["Authorization"] == 'MediaBrowser Token="stored-key"'
+    assert items["timeout"] == 5
+    assert items["allow_redirects"] is False
+    # the public endpoint is metadata only and carries no key
+    assert public["url"] == "http://jellyfin.example/System/Info/Public"
+    assert "Authorization" not in public["headers"]
     assert "stored-key" not in response.text
 
 
-def test_the_probe_reads_the_name_and_version_from_the_authenticated_endpoint(
+def test_the_probe_reads_the_name_and_version_from_the_public_endpoint(
     client, gui_server, db_path, monkeypatch
 ):
+    """A library user's key is valid: ``/System/Info`` would call it a 401."""
     store_settings(
         db_path,
         jellyfin_url="http://jellyfin.example",
-        jellyfin_api_key=AuthAwareProbe.ACCEPTED,
+        jellyfin_api_key=AuthAwareProbe.LIBRARY_USER,
     )
     probe = AuthAwareProbe()
     monkeypatch.setattr(gui, "PROBE_SESSION", probe)
@@ -1512,7 +1547,42 @@ def test_the_probe_reads_the_name_and_version_from_the_authenticated_endpoint(
 
     assert response.status_code == 200
     assert response.json() == {"ok": True, "name": "Living Room", "version": "10.10.3"}
-    assert probe.calls == ["http://jellyfin.example/System/Info"]
+    assert probe.calls == [
+        "http://jellyfin.example/Items?Limit=1",
+        "http://jellyfin.example/System/Info/Public",
+    ]
+
+
+@pytest.mark.parametrize(
+    "public",
+    [
+        pytest.param(ProbeResponse(status_code=500), id="server-error"),
+        pytest.param(requests.ConnectionError("gone"), id="unreachable"),
+        pytest.param(ProbeResponse(payload={}), id="no-fields"),
+    ],
+)
+def test_the_probe_still_connects_when_the_public_info_is_unavailable(
+    client, gui_server, db_path, monkeypatch, public
+):
+    """The name and version are decoration: losing them must not fail a key."""
+    store_settings(
+        db_path,
+        jellyfin_url="http://jellyfin.example",
+        jellyfin_api_key=AuthAwareProbe.LIBRARY_USER,
+    )
+    probe = ProbeRecorder(ProbeResponse(payload={"Items": []}), public)
+    monkeypatch.setattr(gui, "PROBE_SESSION", probe)
+
+    response = client.post(
+        f"{gui_server.url}/api/settings/test-jellyfin", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "name": "Jellyfin", "version": ""}
+    assert [call["url"] for call in probe.calls] == [
+        "http://jellyfin.example/Items?Limit=1",
+        "http://jellyfin.example/System/Info/Public",
+    ]
 
 
 def test_the_probe_refuses_a_key_the_server_does_not_accept(
@@ -1521,7 +1591,7 @@ def test_the_probe_refuses_a_key_the_server_does_not_accept(
     """A key Jellyfin never issued must not read as "Connected".
 
     ``/System/Info/Public`` answers 200 to this key too, so this test fails if
-    the probe goes back to the unauthenticated endpoint.
+    the probe goes back to authenticating with the unauthenticated endpoint.
     """
     store_settings(
         db_path,
@@ -1540,7 +1610,31 @@ def test_the_probe_refuses_a_key_the_server_does_not_accept(
         "ok": False,
         "error": "Jellyfin rejected the API key (HTTP 401)",
     }
-    assert probe.calls == ["http://jellyfin.example/System/Info"]
+    assert probe.calls == ["http://jellyfin.example/Items?Limit=1"]
+
+
+def test_a_key_refused_by_items_is_rejected_even_if_the_admin_endpoint_would_answer(
+    client, gui_server, db_path, monkeypatch
+):
+    """The admin-only endpoint is not special-cased: no falling back to it."""
+    store_settings(
+        db_path,
+        jellyfin_url="http://jellyfin.example",
+        jellyfin_api_key="regular-user-key",
+    )
+    probe = ItemsRejectingProbe()
+    monkeypatch.setattr(gui, "PROBE_SESSION", probe)
+
+    response = client.post(
+        f"{gui_server.url}/api/settings/test-jellyfin", headers=HDR, timeout=5
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": False,
+        "error": "Jellyfin rejected the API key (HTTP 401)",
+    }
+    assert probe.calls == ["http://jellyfin.example/Items?Limit=1"]
 
 
 def test_the_jellyfin_probe_tests_a_candidate_pair_without_saving_it(
@@ -1552,7 +1646,8 @@ def test_the_jellyfin_probe_tests_a_candidate_pair_without_saving_it(
         jellyfin_api_key="stored-key",
     )
     recorder = ProbeRecorder(
-        ProbeResponse(payload={"ServerName": "New", "Version": "1"})
+        ProbeResponse(payload={"Items": []}),
+        ProbeResponse(payload={"ServerName": "New", "Version": "1"}),
     )
     monkeypatch.setattr(gui, "PROBE_SESSION", recorder)
 
@@ -1565,9 +1660,10 @@ def test_the_jellyfin_probe_tests_a_candidate_pair_without_saving_it(
 
     assert response.status_code == 200
     assert response.json()["ok"] is True
-    (call,) = recorder.calls
-    assert call["url"] == "http://candidate.example/System/Info"
-    assert call["headers"]["Authorization"] == 'MediaBrowser Token="candidate-key"'
+    items, public = recorder.calls
+    assert items["url"] == "http://candidate.example/Items?Limit=1"
+    assert items["headers"]["Authorization"] == 'MediaBrowser Token="candidate-key"'
+    assert public["url"] == "http://candidate.example/System/Info/Public"
     assert "candidate-key" not in response.text
     assert fetch_all(
         db_path, "SELECT jellyfin_url, jellyfin_api_key, revision FROM settings"
@@ -1640,7 +1736,8 @@ def test_the_probe_follows_a_same_host_redirect(
         db_path, jellyfin_url="http://jellyfin.example", jellyfin_api_key=SECRET_KEY
     )
     recorder = ProbeRecorder(
-        ProbeResponse(status_code=302, location="/System/Info?moved=1"),
+        ProbeResponse(status_code=302, location="/Items?Limit=1&moved=1"),
+        ProbeResponse(payload={"Items": []}),
         ProbeResponse(payload={"ServerName": "S", "Version": "2"}),
     )
     monkeypatch.setattr(gui, "PROBE_SESSION", recorder)
@@ -1651,8 +1748,9 @@ def test_the_probe_follows_a_same_host_redirect(
 
     assert body["ok"] is True
     assert [call["url"] for call in recorder.calls] == [
-        "http://jellyfin.example/System/Info",
-        "http://jellyfin.example/System/Info?moved=1",
+        "http://jellyfin.example/Items?Limit=1",
+        "http://jellyfin.example/Items?Limit=1&moved=1",
+        "http://jellyfin.example/System/Info/Public",
     ]
 
 

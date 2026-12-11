@@ -299,13 +299,50 @@ def _probe_error(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"[:200]
 
 
-def _jellyfin_probe(url: str, api_key: str) -> dict[str, Any]:
-    """Probe ``GET /System/Info``; a result dict, never an exception.
+def _probe_get(
+    target: str, headers: dict[str, str]
+) -> tuple[Any, dict[str, Any] | None]:
+    """``GET`` with same-origin redirects only; ``(response, None)`` or an error.
 
-    ``/System/Info/Public`` answers 200 for every caller, key or not, so it can
-    only prove the server is up. ``/System/Info`` is the authenticated one: it
-    carries ``ServerName`` and ``Version`` as well, and answers 401/403 for a key
-    the server does not accept - which is what the form is asking about.
+    Redirects are not followed automatically: a 3xx is followed only when it
+    stays on the configured host, because the probe must not become a request to
+    a host the operator never named.
+    """
+    origin = _origin(target)
+    for _ in range(_MAX_PROBE_REDIRECTS + 1):
+        try:
+            response = PROBE_SESSION.get(
+                target,
+                headers=headers,
+                timeout=_PROBE_TIMEOUT,
+                allow_redirects=False,
+            )
+        except requests.exceptions.RequestException as exc:
+            return None, {"ok": False, "error": _probe_error(exc)}
+        location = response.headers.get("Location")
+        if response.status_code in _PROBE_REDIRECTS and location:
+            following = urljoin(target, location)
+            if origin is None or _origin(following) != origin:
+                return None, {
+                    "ok": False,
+                    "error": "Jellyfin redirected to another host",
+                }
+            target = following
+            continue
+        return response, None
+    return None, {"ok": False, "error": "Jellyfin redirected too many times"}
+
+
+def _jellyfin_probe(url: str, api_key: str) -> dict[str, Any]:
+    """Probe ``GET /Items``; a result dict, never an exception.
+
+    The probe asks the endpoint a run actually uses, with the same auth header,
+    so "Connected" means "a run would get the library". ``/System/Info`` is not
+    an option: it is the admin endpoint on some servers and answers 401/403 for
+    a perfectly valid key that belongs to a regular library user, which made the
+    form reject keys that work. ``/System/Info/Public`` needs no key at all and
+    so can never prove authentication; it is read afterwards, best-effort, only
+    for the display name and version, and its failure does not fail the probe.
 
     Redirects are not followed automatically: a 3xx is followed only when it
     stays on the configured host, because the probe must not become a request to
@@ -319,33 +356,13 @@ def _jellyfin_probe(url: str, api_key: str) -> dict[str, Any]:
     if problem:
         return {"ok": False, "error": f"Jellyfin URL {problem}"}
 
-    target = f"{base}/System/Info"
-    origin = _origin(target)
     headers = {
         "Authorization": f'MediaBrowser Token="{api_key}"',
         "accept": "application/json",
     }
-    response = None
-    for _ in range(_MAX_PROBE_REDIRECTS + 1):
-        try:
-            response = PROBE_SESSION.get(
-                target,
-                headers=headers,
-                timeout=_PROBE_TIMEOUT,
-                allow_redirects=False,
-            )
-        except requests.exceptions.RequestException as exc:
-            return {"ok": False, "error": _probe_error(exc)}
-        location = response.headers.get("Location")
-        if response.status_code in _PROBE_REDIRECTS and location:
-            following = urljoin(target, location)
-            if origin is None or _origin(following) != origin:
-                return {"ok": False, "error": "Jellyfin redirected to another host"}
-            target = following
-            continue
-        break
-    else:
-        return {"ok": False, "error": "Jellyfin redirected too many times"}
+    response, error = _probe_get(f"{base}/Items?Limit=1", headers)
+    if error is not None:
+        return error
 
     if response.status_code in (401, 403):
         return {
@@ -355,16 +372,27 @@ def _jellyfin_probe(url: str, api_key: str) -> dict[str, Any]:
     if response.status_code != 200:
         return {"ok": False, "error": f"Jellyfin returned HTTP {response.status_code}"}
     try:
-        info = response.json()
+        library = response.json()
     except ValueError:
         return {"ok": False, "error": "Jellyfin returned a non-JSON response"}
-    if not isinstance(info, dict):
+    if not isinstance(library, dict):
         return {"ok": False, "error": "Jellyfin returned an unexpected response"}
-    return {
-        "ok": True,
-        "name": info.get("ServerName"),
-        "version": info.get("Version"),
-    }
+
+    name, version = "Jellyfin", ""
+    public, _ = _probe_get(f"{base}/System/Info/Public", {"accept": "application/json"})
+    if public is not None and public.status_code == 200:
+        try:
+            info = public.json()
+        except ValueError:
+            info = None
+        if isinstance(info, dict):
+            server_name = info.get("ServerName")
+            server_version = info.get("Version")
+            if isinstance(server_name, str) and server_name:
+                name = server_name
+            if isinstance(server_version, str) and server_version:
+                version = server_version
+    return {"ok": True, "name": name, "version": version}
 
 
 def _public_base_url() -> str:
