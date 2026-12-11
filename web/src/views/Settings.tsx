@@ -250,6 +250,8 @@ interface TextFieldProps {
   max?: number;
   mono?: boolean;
   autoComplete?: string;
+  /** Width utilities for the control itself, so it never fills its row. */
+  controlClassName?: string;
 }
 
 function TextField({
@@ -266,6 +268,7 @@ function TextField({
   max,
   mono,
   autoComplete,
+  controlClassName,
 }: TextFieldProps) {
   return (
     <div className="flex flex-col gap-1">
@@ -284,7 +287,9 @@ function TextField({
         onChange={(event) => onValueChange(event.target.value)}
         aria-invalid={error ? true : undefined}
         aria-describedby={describedBy(id, hint, error)}
-        className={`${CONTROL} ${mono ? "font-mono" : ""} disabled:opacity-60`}
+        className={`${CONTROL} ${mono ? "font-mono" : ""} ${
+          controlClassName ?? ""
+        } disabled:opacity-60`}
       />
       {hint
         ? <p id={`${id}-hint`} className="text-[11px] text-muted">{hint}</p>
@@ -303,6 +308,8 @@ interface SelectFieldProps {
   options: ReadonlyArray<{ value: string; label: string }>;
   onValueChange: (value: string) => void;
   error?: string;
+  /** Width utilities for the select itself, so it never fills its row. */
+  controlClassName?: string;
 }
 
 function SelectField({
@@ -312,6 +319,7 @@ function SelectField({
   options,
   onValueChange,
   error,
+  controlClassName,
 }: SelectFieldProps) {
   return (
     <div className="flex flex-col gap-1">
@@ -324,7 +332,7 @@ function SelectField({
         onChange={(event) => onValueChange(event.target.value)}
         aria-invalid={error ? true : undefined}
         aria-describedby={describedBy(id, undefined, error)}
-        className={CONTROL}
+        className={`${CONTROL} ${controlClassName ?? ""}`}
       >
         {options.map((option) => (
           <option key={option.value} value={option.value}>
@@ -388,7 +396,10 @@ function Section({
   children: ReactNode;
 }) {
   return (
-    <section aria-labelledby={`${id}-heading`} className="mt-6">
+    <section
+      aria-labelledby={`${id}-heading`}
+      className="mt-6 max-w-[840px]"
+    >
       <h2 id={`${id}-heading`} className="text-[13px] font-semibold">
         {title}
       </h2>
@@ -574,7 +585,7 @@ export function Settings() {
         title="Jellyfin"
         description="Where the library is read from and posters are uploaded to."
       >
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid max-w-[560px] gap-3 sm:grid-cols-2 sm:gap-x-6">
           <TextField
             id="settings-jellyfin-url"
             label="Server URL"
@@ -654,7 +665,7 @@ export function Settings() {
         title="Poster"
         description="What the generated poster shows. The preview follows the form, not the saved settings."
       >
-        <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_auto]">
+        <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_232px] lg:gap-8">
           <div className="grid content-start gap-3 sm:grid-cols-2">
             <SelectField
               id="settings-poster-lang"
@@ -663,6 +674,7 @@ export function Settings() {
               options={LANGUAGES}
               onValueChange={(value) => edit("poster_lang", value)}
               error={errors.poster_lang}
+              controlClassName="w-56"
             />
             <SelectField
               id="settings-poster-rating-source"
@@ -671,6 +683,7 @@ export function Settings() {
               options={RATING_SOURCES}
               onValueChange={(value) => edit("poster_rating_source", value)}
               error={errors.poster_rating_source}
+              controlClassName="w-56"
             />
             <Toggle
               id="settings-poster-trend"
@@ -708,7 +721,9 @@ export function Settings() {
               error={errors.poster_age_rating}
             />
           </div>
-          <PosterPreview options={previewOptions(form)} />
+          <div className="flex justify-center lg:block lg:self-start">
+            <PosterPreview options={previewOptions(form)} />
+          </div>
         </div>
       </Section>
 
@@ -722,6 +737,7 @@ export function Settings() {
             id="settings-run-interval"
             label="Interval (minutes)"
             type="number"
+            controlClassName="w-32"
             min={1}
             value={form.run_interval_minutes}
             onValueChange={(value) => edit("run_interval_minutes", value)}
@@ -731,6 +747,7 @@ export function Settings() {
             id="settings-run-workers"
             label="Check workers"
             type="number"
+            controlClassName="w-32"
             min={1}
             max={50}
             value={form.check_workers}
@@ -759,6 +776,7 @@ export function Settings() {
             id="settings-limit-refresh"
             label="Refresh requests per client"
             type="number"
+            controlClassName="w-32"
             min={1}
             value={form.api_rate_limit}
             onValueChange={(value) => edit("api_rate_limit", value)}
@@ -768,6 +786,7 @@ export function Settings() {
             id="settings-limit-refresh-global"
             label="Refresh requests, all clients"
             type="number"
+            controlClassName="w-32"
             min={1}
             value={form.api_global_refresh_limit}
             onValueChange={(value) => edit("api_global_refresh_limit", value)}
@@ -777,6 +796,7 @@ export function Settings() {
             id="settings-limit-status"
             label="Status requests per client"
             type="number"
+            controlClassName="w-32"
             min={1}
             value={form.api_status_rate_limit}
             onValueChange={(value) => edit("api_status_rate_limit", value)}
@@ -786,6 +806,7 @@ export function Settings() {
             id="settings-limit-auth-fails"
             label="Failed logins before lockout"
             type="number"
+            controlClassName="w-32"
             min={1}
             value={form.auth_fail_limit}
             onValueChange={(value) => edit("auth_fail_limit", value)}
@@ -795,6 +816,7 @@ export function Settings() {
             id="settings-limit-lockout"
             label="Lockout (minutes)"
             type="number"
+            controlClassName="w-32"
             min={1}
             value={form.auth_lockout_minutes}
             onValueChange={(value) => edit("auth_lockout_minutes", value)}

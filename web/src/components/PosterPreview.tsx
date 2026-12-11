@@ -68,15 +68,18 @@ export function PosterPreview({ options }: { options: PreviewOptions }) {
   }, [target]);
 
   return (
-    <figure className="m-0 w-[160px]">
-      <div className="relative h-[240px] w-[160px] overflow-hidden rounded-panel border border-line-subtle bg-surface">
+    <figure className="m-0 w-[224px] max-w-full rounded-panel border border-line bg-surface p-3 lg:w-full">
+      <figcaption className="mb-2 text-[11px] text-muted">
+        Poster preview
+      </figcaption>
+      <div className="relative mx-auto aspect-[2/3] w-[200px] overflow-hidden rounded-panel border border-line-subtle bg-surface">
         {target !== null && !failed
           ? (
             <img
               src={src ?? target}
               alt={`Poster preview for ${imdbId}`}
-              width={160}
-              height={240}
+              width={200}
+              height={300}
               onError={() => setFailed(true)}
               className="h-full w-full object-cover"
             />
@@ -89,7 +92,7 @@ export function PosterPreview({ options }: { options: PreviewOptions }) {
       </div>
       <label
         htmlFor="poster-preview-sample"
-        className="mt-2 flex flex-col gap-1 text-[11px] text-muted"
+        className="mt-3 flex flex-col gap-1 text-[11px] text-muted"
       >
         Sample IMDb id
         <input
