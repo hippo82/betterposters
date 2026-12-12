@@ -22,6 +22,12 @@ const SEARCH_DEBOUNCE_MS = 300;
 const RETRY_POLL_MS = 2_000;
 const RETRY_MAX_MS = 30_000;
 const RETRY_TIMEOUT_MS = 10_000;
+/** A row with no poster at its source cannot change on a retry, so it settles
+ * after a couple of polls instead of the full window. */
+const RETRY_NO_SOURCE_MS = 4_000;
+/** What a retry that ends as a skip says once the row settles unchanged. */
+const NO_CHANGE_NOTICE = "No change";
+const MISSING_SOURCE_NOTICE = "No poster at source — nothing to update";
 const MISSING = "—";
 
 const FILTER_TYPES = ["Movie", "Series", "Season"] as const;
@@ -180,6 +186,22 @@ interface RetryWatch {
   /** Row state at acceptance; any change means the retry has landed. */
   signature: string;
   startedAt: number;
+  /** How long this row may spin; a missing source cannot become anything. */
+  deadlineMs: number;
+  /** The neutral note shown if the row settles without changing. */
+  settledNotice: string;
+}
+
+interface RetryNotice {
+  /** Row state when the watch gave up; a later change drops the note. */
+  signature: string;
+  text: string;
+}
+
+interface RetryState {
+  watches: Record<string, RetryWatch>;
+  /** Notes left by watches that settled unchanged, one per row. */
+  notices: Record<string, RetryNotice>;
 }
 
 /** Everything a retry can move, in one comparable value. */
@@ -189,6 +211,23 @@ function retrySignature(item: PosterItem): string {
   );
 }
 
+/** How a retry on this row can end, and how long to wait before saying so.
+ *
+ * The endpoint is fire-and-forget (`202` for both an update and a skip), so
+ * only the row itself can tell the two apart. A row already marked as having
+ * no poster at its source cannot become anything else, so its "nothing to
+ * update" is knowable after a few seconds; any other row gets the full window.
+ */
+function retryWatch(item: PosterItem): RetryWatch {
+  const missingSource = item.last_error === MISSING_SOURCE_ERROR;
+  return {
+    signature: retrySignature(item),
+    startedAt: Date.now(),
+    deadlineMs: missingSource ? RETRY_NO_SOURCE_MS : RETRY_MAX_MS,
+    settledNotice: missingSource ? MISSING_SOURCE_NOTICE : NO_CHANGE_NOTICE,
+  };
+}
+
 interface RetryButtonProps {
   itemId: string;
   label: string;
@@ -196,6 +235,8 @@ interface RetryButtonProps {
   retrying: boolean;
   /** Why this row can never be retried; a value disables the button. */
   blockedReason?: string;
+  /** A neutral note the parent left when a retry settled without changing. */
+  settledNotice?: string;
   onAccepted: () => void;
 }
 
@@ -213,6 +254,7 @@ function RetryButton({
   label,
   retrying,
   blockedReason,
+  settledNotice,
   onAccepted,
 }: RetryButtonProps) {
   const [notice, setNotice] = useState<string | null>(null);
@@ -229,6 +271,9 @@ function RetryButton({
 
   const blocked = blockedReason !== undefined;
   const busy = mutation.isPending || retrying;
+  // A request-level failure is red and wins; the parent's note is neutral and
+  // only describes a retry that settled without changing anything.
+  const outcome = notice ?? (busy ? null : settledNotice);
 
   return (
     <div className="flex flex-col items-end gap-1">
@@ -248,13 +293,15 @@ function RetryButton({
       {blocked
         ? <span id={reasonId} className="sr-only">{blockedReason}</span>
         : null}
-      {notice
+      {outcome
         ? (
           <p
             role="status"
-            className="max-w-[32ch] text-right text-[11px] text-danger"
+            className={`max-w-[32ch] text-right text-[11px] ${
+              notice ? "text-danger" : "text-muted"
+            }`}
           >
-            {notice}
+            {outcome}
           </p>
         )
         : null}
@@ -270,7 +317,10 @@ export function Library() {
   const [state, setState] = useState<StateFilter>("all");
   const [offset, setOffset] = useState(0);
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [watches, setWatches] = useState<Record<string, RetryWatch>>({});
+  const [retryState, setRetryState] = useState<RetryState>({
+    watches: {},
+    notices: {},
+  });
 
   useEffect(() => {
     if (search === query) return;
@@ -299,23 +349,32 @@ export function Library() {
 
   // A `202` only queues the work; the row changes when the worker is done, so
   // every unsettled retry keeps the table on a slow poll. The watch ends when
-  // the row's state actually moves, when the row leaves the page, or after
-  // RETRY_MAX_MS; there is no per-request result to wait for.
-  const watching = Object.keys(watches).length > 0;
+  // the row's state actually moves, when the row leaves the page, or when its
+  // own deadline passes; a retry that ends as a skip moves nothing, so the
+  // deadline is what settles it - with a neutral note instead of silence.
+  const watching = Object.keys(retryState.watches).length > 0;
 
   useEffect(() => {
     if (!watching) return;
     const id = window.setInterval(() => {
       void queryClient.invalidateQueries({ queryKey: ["items"] });
-      setWatches((current) => {
+      setRetryState((current) => {
         const now = Date.now();
-        const next: Record<string, RetryWatch> = {};
+        const watches: Record<string, RetryWatch> = {};
+        const notices = { ...current.notices };
         let changed = false;
-        for (const [itemId, watch] of Object.entries(current)) {
-          if (now - watch.startedAt >= RETRY_MAX_MS) changed = true;
-          else next[itemId] = watch;
+        for (const [itemId, watch] of Object.entries(current.watches)) {
+          if (now - watch.startedAt >= watch.deadlineMs) {
+            notices[itemId] = {
+              signature: watch.signature,
+              text: watch.settledNotice,
+            };
+            changed = true;
+          } else {
+            watches[itemId] = watch;
+          }
         }
-        return changed ? next : current;
+        return changed ? { watches, notices } : current;
       });
     }, RETRY_POLL_MS);
     return () => window.clearInterval(id);
@@ -323,29 +382,43 @@ export function Library() {
 
   useEffect(() => {
     if (!data) return;
-    setWatches((current) => {
-      const next = { ...current };
+    setRetryState((current) => {
+      const watches = { ...current.watches };
+      const notices = { ...current.notices };
       let changed = false;
-      for (const [itemId, watch] of Object.entries(current)) {
+      for (const [itemId, watch] of Object.entries(current.watches)) {
         const row = data.items.find((item) => item.item_id === itemId);
         if (!row || retrySignature(row) !== watch.signature) {
-          delete next[itemId];
+          delete watches[itemId];
           changed = true;
         }
       }
-      return changed ? next : current;
+      // A note describes the row as it was when its retry gave up; a row that
+      // moved afterwards makes it stale, and so does a row that left the page.
+      for (const [itemId, notice] of Object.entries(current.notices)) {
+        const row = data.items.find((item) => item.item_id === itemId);
+        if (!row || retrySignature(row) !== notice.signature) {
+          delete notices[itemId];
+          changed = true;
+        }
+      }
+      return changed ? { watches, notices } : current;
     });
   }, [data]);
 
   const onRetryAccepted = useCallback(
     (item: PosterItem) => {
-      setWatches((current) => ({
-        ...current,
-        [item.item_id]: {
-          signature: retrySignature(item),
-          startedAt: Date.now(),
-        },
-      }));
+      setRetryState((current) => {
+        const notices = { ...current.notices };
+        delete notices[item.item_id];
+        return {
+          notices,
+          watches: {
+            ...current.watches,
+            [item.item_id]: retryWatch(item),
+          },
+        };
+      });
       void queryClient.invalidateQueries({ queryKey: ["items"] });
     },
     [queryClient],
@@ -466,8 +539,9 @@ export function Library() {
         <RetryButton
           itemId={item.item_id}
           label={itemLabel(item)}
-          retrying={Boolean(watches[item.item_id])}
+          retrying={Boolean(retryState.watches[item.item_id])}
           blockedReason={item.imdb_id ? undefined : NO_IMDB_RETRY_REASON}
+          settledNotice={retryState.notices[item.item_id]?.text}
           onAccepted={() => onRetryAccepted(item)}
         />
       ),

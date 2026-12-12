@@ -361,6 +361,115 @@ describe("Library", () => {
     expect(vi.mocked(getItems).mock.calls.length).toBe(settled);
   });
 
+  it("settles a missing-source retry with a neutral note instead of spinning", async () => {
+    vi.useFakeTimers();
+    vi.mocked(getItems).mockResolvedValue(
+      page({
+        items: [
+          {
+            item_id: "dune",
+            imdb_id: "tt1160419",
+            image_tag: null,
+            source_etag: null,
+            updated_at: null,
+            name: "Dune",
+            type: "Movie",
+            last_error: MISSING_SOURCE_ERROR,
+            error_at: "2026-12-10T08:00:00+00:00",
+          },
+        ],
+        total: 1,
+      }),
+    );
+    renderLibrary();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const row = screen.getByRole("row", { name: /Dune/ });
+    const button = within(row).getByRole("button", { name: /retry dune/i });
+    await act(async () => {
+      fireEvent.click(button);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(button).toHaveTextContent(/^Retrying… Dune$/);
+
+    // The source has no poster, so the retry cannot change anything: the button
+    // settles after a few seconds rather than after the full 30 s window.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_000);
+    });
+
+    expect(button).toHaveTextContent(/^Retry Dune$/);
+    expect(button).toBeEnabled();
+    const note = within(row).getByRole("status");
+    expect(note).toHaveTextContent("No poster at source — nothing to update");
+    expect(note).toBeVisible();
+    expect(note).toHaveClass("text-muted");
+    expect(note).not.toHaveClass("text-danger");
+    expect(within(row).queryByText("Error")).not.toBeInTheDocument();
+  });
+
+  it("settles an unchanged retry with a neutral 'No change' note", async () => {
+    vi.useFakeTimers();
+    renderLibrary();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const row = screen.getByRole("row", { name: /Alien/ });
+    const button = within(row).getByRole("button", { name: /retry alien/i });
+    await act(async () => {
+      fireEvent.click(button);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(button).toHaveTextContent(/^Retrying… Alien$/);
+
+    // Not a missing source, so this row gets the full window; an unchanged row
+    // ends as a skip and must say so rather than revert silently.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+
+    expect(button).toHaveTextContent(/^Retry Alien$/);
+    expect(button).toBeEnabled();
+    const note = within(row).getByRole("status");
+    expect(note).toHaveTextContent("No change");
+    expect(note).toHaveClass("text-muted");
+  });
+
+  it("settles a changed row without a neutral note", async () => {
+    vi.useFakeTimers();
+    renderLibrary();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const row = screen.getByRole("row", { name: /Alien/ });
+    const button = within(row).getByRole("button", { name: /retry alien/i });
+    await act(async () => {
+      fireEvent.click(button);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    vi.mocked(getItems).mockResolvedValue(
+      page({
+        items: ITEMS.map((item) =>
+          item.item_id === "abc123"
+            ? { ...item, updated_at: new Date().toISOString() }
+            : item
+        ),
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+
+    expect(button).toHaveTextContent(/^Retry Alien$/);
+    expect(button).toBeEnabled();
+    expect(within(row).queryByRole("status")).not.toBeInTheDocument();
+  });
+
   it("keeps the row and explains a 409 inline", async () => {
     vi.mocked(retryItem).mockRejectedValue(
       new ApiError(409, "run in progress"),
