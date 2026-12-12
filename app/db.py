@@ -580,16 +580,29 @@ def upsert_items(conn, items):
 def mark_error(conn, item_id, reason, keep_at=False):
     """Record a download failure for an already-known item; never inserts.
 
-    ``keep_at`` leaves an ``error_at`` that is already set alone, so a poster
-    that is permanently absent at the source keeps the moment it was first seen
-    missing instead of looking like it failed again on every run. A real failure
-    keeps the default: it happened again, so the timestamp moves.
+    ``keep_at`` leaves an ``error_at`` that is already set alone, but only when
+    the row already carries this same reason: a poster that is permanently
+    absent at the source keeps the moment it was first seen missing instead of
+    looking like it failed again on every run. Anything else keeps the default
+    and moves the timestamp, because the row is now saying something new - a
+    write last time and "no poster at source" now is a different moment.
     """
-    at = "COALESCE(error_at, ?)" if keep_at else "?"
-    conn.execute(
-        f"UPDATE posters SET last_error = ?, error_at = {at} WHERE item_id = ?",
-        (reason, datetime.now(timezone.utc).isoformat(), item_id),
-    )
+    now = datetime.now(timezone.utc).isoformat()
+    if keep_at:
+        conn.execute(
+            """
+            UPDATE posters SET last_error = ?,
+                   error_at = CASE WHEN last_error = ? THEN COALESCE(error_at, ?)
+                                   ELSE ? END
+             WHERE item_id = ?
+            """,
+            (reason, reason, now, now, item_id),
+        )
+    else:
+        conn.execute(
+            "UPDATE posters SET last_error = ?, error_at = ? WHERE item_id = ?",
+            (reason, now, item_id),
+        )
     conn.commit()
 
 

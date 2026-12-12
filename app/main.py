@@ -304,7 +304,12 @@ def update_item(
         _log_item_missing(item, imdb_id)
         if itype == "Season":
             # a season reuses its series poster; a poster missing at the source
-            # is recorded once for the series, not per season
+            # is recorded once for the series, not per season. The season row
+            # writes nothing, so an error it still carries from an earlier run
+            # has to be cleared here: nothing else would ever touch it again
+            # while the poster stays absent, and the row would stay red with a
+            # reason this run just contradicted.
+            db.clear_error(conn, item_id)
             return "skipped"
         db.mark_error(conn, item_id, MISSING_SOURCE, keep_at=True)
         return "skipped"
@@ -336,7 +341,10 @@ def update_item(
     if status == "error":
         if itype == "Season":
             # a season reuses its series poster; a missing/broken source
-            # poster is reported once for the series, not per season
+            # poster is reported once for the series, not per season. Same as
+            # the missing branch: this row writes nothing, so a stale error must
+            # be cleared rather than left to outlive the run that saw it.
+            db.clear_error(conn, item_id)
             return "skipped"
         return fail("btttr.cc source returned an error")
 
@@ -366,10 +374,14 @@ def update_item(
             # The conditional fetch had just answered 304, and the unconditional
             # refetch says the source has no poster: the two disagree, so there
             # is nothing to restore and nothing this run can fix. Deliberately a
-            # skip, not a failure - the next run decides again, and the row
-            # records which state it saw. A season's series row carries it.
+            # skip, not a failure. A season records nothing at all here - its
+            # series row only carries the anomaly if the series itself is fetched
+            # missing in this run; otherwise the series' own fetch may answer
+            # unchanged and clear that row's error, so the season's skip is
+            # explained by the log line alone.
             _log_item_missing(item, imdb_id)
             if itype == "Season":
+                db.clear_error(conn, item_id)
                 return "skipped"
             db.mark_error(conn, item_id, MISSING_SOURCE, keep_at=True)
             return "skipped"

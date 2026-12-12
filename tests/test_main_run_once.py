@@ -378,7 +378,11 @@ def test_restore_that_finds_no_source_poster_is_a_skip(run_env, db_path, caplog)
 
 
 def test_a_restore_missing_for_a_season_does_not_mark_the_season(run_env, db_path):
+    """Nothing is recorded for the season - and an older error does not survive."""
     seed(db_path, "s1e1", "tt1", "t1", '"e1"')
+    conn = db.init_db()
+    db.mark_error(conn, "s1e1", "restore upload failed (source status: error)")
+    conn.close()
     responses = iter(
         [
             ("unchanged", None, '"e1"'),
@@ -394,7 +398,44 @@ def test_a_restore_missing_for_a_season_does_not_mark_the_season(run_env, db_pat
     assert main.run_once(False) == 0
 
     assert main.last_result["errors"] == 0
-    assert fetch_all(db_path, "SELECT last_error FROM posters") == [(None,)]
+    assert fetch_all(db_path, "SELECT last_error, error_at FROM posters") == [
+        (None, None)
+    ]
+
+
+@pytest.mark.parametrize("status", ["missing", "error"])
+def test_a_season_skip_clears_an_error_from_an_earlier_run(run_env, db_path, status):
+    """A season row writes nothing, so a stale error must be cleared instead.
+
+    The season reuses its series poster and records no reason of its own; while
+    the poster stays absent nothing else touches the row, so without the clear
+    it would sit in ``state=error`` forever with a reason no later run supports.
+    """
+    record = item("s1e1", itype="Season", imdb="tt1", name="Show S1")
+    conn = db.init_db()
+    db.upsert_items(conn, [record])
+    db.mark_error(conn, "s1e1", "Jellyfin upload failed")
+    conn.close()
+
+    run_env(
+        items=[record],
+        fresh_tags={"s1e1": "t1"},
+        posters=fixed(status),
+    )
+
+    assert main.run_once(False) == 0
+
+    assert fetch_all(db_path, "SELECT last_error, error_at FROM posters") == [
+        (None, None)
+    ]
+    conn = db.init_db()
+    try:
+        rows, total = db.list_items(
+            conn, offset=0, limit=10, q=None, type_=None, state="error"
+        )
+    finally:
+        conn.close()
+    assert (rows, total) == ([], 0)
 
 
 def test_series_type_counters_are_reported(run_env, db_path):

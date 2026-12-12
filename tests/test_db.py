@@ -177,6 +177,36 @@ def test_mark_error_can_keep_the_first_timestamp(db_path):
     )
 
 
+def test_keep_at_does_not_keep_the_timestamp_of_another_reason(db_path):
+    """``keep_at`` preserves ``error_at`` only for the same reason.
+
+    A row that failed to upload at T1 and is merely missing at T2 must not date
+    "no poster at source" to T1: the GUI shows ``error_at`` as the last attempt.
+    """
+    old = "2000-01-01T00:00:00+00:00"
+    conn = db.init_db()
+    db.upsert_items(
+        conn, [{"Id": "a", "Name": "A", "Type": "Movie", "ProviderIds": {}}]
+    )
+    db.mark_error(conn, "a", "Jellyfin upload failed")
+    conn.execute("UPDATE posters SET error_at = ? WHERE item_id = 'a'", (old,))
+    conn.commit()
+
+    db.mark_error(conn, "a", "no poster at source", keep_at=True)
+
+    reason, moved = fetch_all(db_path, "SELECT last_error, error_at FROM posters")[0]
+    assert reason == "no poster at source"
+    assert moved != old and moved.endswith("+00:00")
+
+    # the same reason from then on is what ``keep_at`` is for
+    db.mark_error(conn, "a", "no poster at source", keep_at=True)
+
+    assert fetch_all(db_path, "SELECT last_error, error_at FROM posters")[0] == (
+        "no poster at source",
+        moved,
+    )
+
+
 def test_list_items_filters_and_paginates(db_path):
     conn = db.init_db()
     db.upsert_items(
