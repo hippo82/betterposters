@@ -69,6 +69,12 @@ export interface StatusResponse {
   uptime_seconds: number;
 }
 
+/**
+ * The server's `last_error` for an item whose source has no poster at all.
+ * It is a skip, not a failure: the row is written so it can explain itself.
+ */
+export const MISSING_SOURCE_ERROR = "no poster at source";
+
 export interface PosterItem {
   item_id: string;
   imdb_id: string | null;

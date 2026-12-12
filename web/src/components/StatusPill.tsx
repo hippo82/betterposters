@@ -1,8 +1,15 @@
 import { ChevronDown } from "lucide-react";
 
 /** The states a poster row can be in. `no-imdb` is the dead end: without an
- * IMDb id there is no source to fetch from, so nothing can ever move it. */
-export type ItemState = "ok" | "error" | "pending" | "no-imdb";
+ * IMDb id there is no source to fetch from, so nothing can ever move it.
+ * `missing-source` is a skip the server records with a message, so it must not
+ * wear the failure colour: the label, not the hue, says what happened. */
+export type ItemState =
+  | "ok"
+  | "error"
+  | "pending"
+  | "no-imdb"
+  | "missing-source";
 
 const STYLES: Record<ItemState, { label: string; text: string; dot: string }> =
   {
@@ -10,6 +17,11 @@ const STYLES: Record<ItemState, { label: string; text: string; dot: string }> =
     error: { label: "Error", text: "text-danger", dot: "bg-danger" },
     pending: { label: "Pending", text: "text-muted", dot: "bg-muted" },
     "no-imdb": { label: "no IMDb id", text: "text-muted", dot: "bg-muted" },
+    "missing-source": {
+      label: "No poster at source",
+      text: "text-muted",
+      dot: "bg-muted",
+    },
   };
 
 interface StatusPillProps {

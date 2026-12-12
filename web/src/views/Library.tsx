@@ -9,6 +9,7 @@ import {
   ApiError,
   getItems,
   type ItemsQuery,
+  MISSING_SOURCE_ERROR,
   type PosterItem,
   retryItem,
   type RunResponse,
@@ -35,7 +36,9 @@ const SECONDARY =
 const STATE_LABELS: Record<StateFilter, string> = {
   all: "Any state",
   ok: "No error",
-  error: "Error",
+  // The server's `error` filter is `last_error IS NOT NULL`, so it also
+  // returns the rows whose source simply has no poster.
+  error: "Error or missing poster",
 };
 
 /** Why a row with no IMDb id has nothing to retry; shown on its Retry button. */
@@ -50,10 +53,18 @@ const TYPE_LABELS: Record<string, string> = {
 };
 
 function itemState(item: PosterItem): ItemState {
+  if (item.last_error === MISSING_SOURCE_ERROR) return "missing-source";
   if (item.last_error) return "error";
   if (!item.imdb_id) return "no-imdb";
   if (item.image_tag) return "ok";
   return "pending";
+}
+
+/** The stored message only when it is a real failure; the missing source is a
+ * skip with its own state, so it gets no error disclosure. */
+function itemError(item: PosterItem): string | null {
+  if (!item.last_error) return null;
+  return item.last_error === MISSING_SOURCE_ERROR ? null : item.last_error;
 }
 
 function itemLabel(item: PosterItem): string {
@@ -433,13 +444,14 @@ export function Library() {
       className: "whitespace-nowrap",
       cell: (item) => {
         const expanded = expandedId === item.item_id;
+        const error = itemError(item);
         return (
           <StatusPill
             state={itemState(item)}
-            error={item.last_error}
+            error={error}
             expanded={expanded}
             controls={detailsId(item)}
-            onToggle={item.last_error
+            onToggle={error
               ? () => setExpandedId(expanded ? null : item.item_id)
               : undefined}
           />
@@ -581,17 +593,19 @@ export function Library() {
               rows={data.items}
               rowId={(item) => item.item_id}
               detailsId={detailsId}
-              details={(item) =>
-                item.last_error && expandedId === item.item_id
+              details={(item) => {
+                const error = itemError(item);
+                return error && expandedId === item.item_id
                   ? (
                     <div className="flex flex-col gap-0.5">
-                      <p className="text-danger">{item.last_error}</p>
+                      <p className="text-danger">{error}</p>
                       <p>
                         Last attempt: {formatAbsolute(item.error_at)}
                       </p>
                     </div>
                   )
-                  : null}
+                  : null;
+              }}
             />
           )
           : null}

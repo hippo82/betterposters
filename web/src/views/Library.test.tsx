@@ -13,6 +13,7 @@ import {
   ApiError,
   getItems,
   type ItemsResponse,
+  MISSING_SOURCE_ERROR,
   type PosterItem,
   retryItem,
 } from "../api";
@@ -114,6 +115,58 @@ describe("Library", () => {
     expect(within(severance).getAllByText("—").length).toBeGreaterThan(0);
   });
 
+  it("shows a missing source poster as a neutral label, not an error", async () => {
+    // Pinned to the server's value (app/main.py MISSING_SOURCE); the mock below
+    // uses the constant, so this is the only check on the wire string.
+    expect(MISSING_SOURCE_ERROR).toBe("no poster at source");
+    vi.mocked(getItems).mockResolvedValue(
+      page({
+        items: [
+          {
+            item_id: "missing-src",
+            imdb_id: "tt1160419",
+            image_tag: null,
+            source_etag: null,
+            updated_at: null,
+            name: "Dune",
+            type: "Movie",
+            last_error: MISSING_SOURCE_ERROR,
+            error_at: "2026-12-10T08:00:00+00:00",
+          },
+          {
+            item_id: "upload-failed",
+            imdb_id: "tt0068646",
+            image_tag: null,
+            source_etag: null,
+            updated_at: null,
+            name: "Alien",
+            type: "Movie",
+            last_error: "upload failed",
+            error_at: "2026-12-10T08:00:00+00:00",
+          },
+        ],
+        total: 2,
+      }),
+    );
+    renderLibrary();
+
+    const missing = await screen.findByRole("row", { name: /Dune/ });
+    const neutral = within(missing).getByText("No poster at source");
+    expect(neutral).toBeVisible();
+    expect(neutral.parentElement).toHaveClass("text-muted");
+    expect(within(missing).queryByText("Error")).not.toBeInTheDocument();
+    // No disclosure: the label is the whole message.
+    expect(within(missing).queryByRole("button", { name: /poster at source/i }))
+      .not.toBeInTheDocument();
+    expect(within(missing).queryByRole("button", { name: /error/i }))
+      .not.toBeInTheDocument();
+
+    const failed = screen.getByRole("row", { name: /Alien/ });
+    expect(within(failed).getByText("Error")).toBeVisible();
+    expect(within(failed).getByRole("button", { name: /upload failed/i }))
+      .toBeVisible();
+  });
+
   it("gives a row without an IMDb id its own state and a disabled Retry", async () => {
     const user = userEvent.setup();
     renderLibrary();
@@ -204,6 +257,8 @@ describe("Library", () => {
 
     await screen.findByRole("row", { name: /Alien/ });
     expect(screen.getByRole("option", { name: "No error" }))
+      .toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "Error or missing poster" }))
       .toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Next" }));
     await waitFor(() => expect(lastQuery()).toMatchObject({ offset: 50 }));
