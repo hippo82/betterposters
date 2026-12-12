@@ -72,6 +72,23 @@ function page(overrides: Partial<ItemsResponse> = {}): ItemsResponse {
   };
 }
 
+/** A row the server marks as having no poster at its source. */
+const DUNE: PosterItem = {
+  item_id: "dune",
+  imdb_id: "tt1160419",
+  image_tag: null,
+  source_etag: null,
+  updated_at: null,
+  name: "Dune",
+  type: "Movie",
+  last_error: MISSING_SOURCE_ERROR,
+  error_at: "2026-12-10T08:00:00+00:00",
+};
+
+/** The full retry window (Library.tsx RETRY_MAX_MS), kept local so the test
+ * fails loudly if that deadline moves. */
+const RETRY_WINDOW_MS = 30_000;
+
 function renderLibrary() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: Infinity } },
@@ -408,6 +425,116 @@ describe("Library", () => {
     expect(note).toHaveClass("text-muted");
     expect(note).not.toHaveClass("text-danger");
     expect(within(row).queryByText("Error")).not.toBeInTheDocument();
+  });
+
+  it("drops the missing-source note when the row changes late in the window", async () => {
+    vi.useFakeTimers();
+    vi.mocked(getItems).mockResolvedValue(page({ items: [DUNE], total: 1 }));
+    renderLibrary();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const row = screen.getByRole("row", { name: /Dune/ });
+    const button = within(row).getByRole("button", { name: /retry dune/i });
+    await act(async () => {
+      fireEvent.click(button);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // The note lands after four seconds, but the poster reappearing at the
+    // source can still make the retry upload; the watch must live through it.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_000);
+    });
+    expect(within(row).getByRole("status")).toHaveTextContent(
+      "No poster at source — nothing to update",
+    );
+    const polls = vi.mocked(getItems).mock.calls.length;
+
+    vi.mocked(getItems).mockResolvedValue(
+      page({
+        items: [
+          {
+            ...DUNE,
+            image_tag: "tag-dune",
+            updated_at: new Date(NOW).toISOString(),
+            last_error: null,
+            error_at: null,
+          },
+        ],
+        total: 1,
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+
+    // Still polling at that point, and the change settles the row like any
+    // other successful retry: no note, no spinner, an updated pill.
+    expect(vi.mocked(getItems).mock.calls.length).toBeGreaterThan(polls);
+    expect(button).toHaveTextContent(/^Retry Dune$/);
+    expect(button).toBeEnabled();
+    expect(within(row).queryByRole("status")).not.toBeInTheDocument();
+    expect(within(row).getByText("OK")).toBeVisible();
+
+    const settled = vi.mocked(getItems).mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(vi.mocked(getItems).mock.calls.length).toBe(settled);
+  });
+
+  it("keeps the missing-source note until the window ends when nothing changes", async () => {
+    vi.useFakeTimers();
+    vi.mocked(getItems).mockResolvedValue(page({ items: [DUNE], total: 1 }));
+    renderLibrary();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const row = screen.getByRole("row", { name: /Dune/ });
+    const button = within(row).getByRole("button", { name: /retry dune/i });
+    await act(async () => {
+      fireEvent.click(button);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_000);
+    });
+    expect(within(row).getByRole("status")).toHaveTextContent(
+      "No poster at source — nothing to update",
+    );
+    const polls = vi.mocked(getItems).mock.calls.length;
+
+    // The note is not the end of the watch: the row is still polled, and the
+    // note stays put while the row itself stays put.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(vi.mocked(getItems).mock.calls.length).toBeGreaterThan(polls);
+    expect(button).toHaveTextContent(/^Retry Dune$/);
+    expect(button).toBeEnabled();
+    expect(within(row).getByRole("status")).toHaveTextContent(
+      "No poster at source — nothing to update",
+    );
+
+    // At the end of the full window the watch settles for good, unchanged.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RETRY_WINDOW_MS);
+    });
+    expect(within(row).getByRole("status")).toHaveTextContent(
+      "No poster at source — nothing to update",
+    );
+    expect(within(row).getByRole("status")).toHaveClass("text-muted");
+    expect(button).toHaveTextContent(/^Retry Dune$/);
+    expect(within(row).queryByText("Error")).not.toBeInTheDocument();
+
+    const settled = vi.mocked(getItems).mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(vi.mocked(getItems).mock.calls.length).toBe(settled);
   });
 
   it("settles an unchanged retry with a neutral 'No change' note", async () => {

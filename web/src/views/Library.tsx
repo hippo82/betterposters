@@ -22,8 +22,10 @@ const SEARCH_DEBOUNCE_MS = 300;
 const RETRY_POLL_MS = 2_000;
 const RETRY_MAX_MS = 30_000;
 const RETRY_TIMEOUT_MS = 10_000;
-/** A row with no poster at its source cannot change on a retry, so it settles
- * after a couple of polls instead of the full window. */
+/** A retry on a row with no poster at its source usually changes nothing, so it
+ * stops showing progress after a couple of polls. The row can still move - the
+ * poster may reappear at the source - so the watch itself stays for the full
+ * window and a later change is still picked up. */
 const RETRY_NO_SOURCE_MS = 4_000;
 /** What a retry that ends as a skip says once the row settles unchanged. */
 const NO_CHANGE_NOTICE = "No change";
@@ -186,10 +188,14 @@ interface RetryWatch {
   /** Row state at acceptance; any change means the retry has landed. */
   signature: string;
   startedAt: number;
-  /** How long this row may spin; a missing source cannot become anything. */
+  /** How long the row may still change before the watch gives up. */
   deadlineMs: number;
-  /** The neutral note shown if the row settles without changing. */
+  /** When to stop showing progress; the watch keeps polling until `deadlineMs`. */
+  quietAtMs: number;
+  /** The neutral note shown once the watch goes quiet. */
   settledNotice: string;
+  /** True past `quietAtMs`: no spinner and a note, but still watching for a change. */
+  quiet: boolean;
 }
 
 interface RetryNotice {
@@ -215,16 +221,21 @@ function retrySignature(item: PosterItem): string {
  *
  * The endpoint is fire-and-forget (`202` for both an update and a skip), so
  * only the row itself can tell the two apart. A row already marked as having
- * no poster at its source cannot become anything else, so its "nothing to
- * update" is knowable after a few seconds; any other row gets the full window.
+ * no poster at its source *probably* has nothing to update, so its spinner
+ * stops after a few seconds and a neutral note takes over. That note is only a
+ * reading of the row as it was: the poster can reappear at the source and the
+ * retry can still land afterwards, so the watch keeps polling for the whole
+ * window and a change there replaces the note with the updated row.
  */
 function retryWatch(item: PosterItem): RetryWatch {
   const missingSource = item.last_error === MISSING_SOURCE_ERROR;
   return {
     signature: retrySignature(item),
     startedAt: Date.now(),
-    deadlineMs: missingSource ? RETRY_NO_SOURCE_MS : RETRY_MAX_MS,
+    deadlineMs: RETRY_MAX_MS,
+    quietAtMs: missingSource ? RETRY_NO_SOURCE_MS : RETRY_MAX_MS,
     settledNotice: missingSource ? MISSING_SOURCE_NOTICE : NO_CHANGE_NOTICE,
+    quiet: false,
   };
 }
 
@@ -352,6 +363,11 @@ export function Library() {
   // the row's state actually moves, when the row leaves the page, or when its
   // own deadline passes; a retry that ends as a skip moves nothing, so the
   // deadline is what settles it - with a neutral note instead of silence.
+  //
+  // A watch can go quiet before its deadline: the row then shows the note and
+  // no spinner, but keeps being polled, so a change that lands late (a poster
+  // back at the source, an upload that took longer than the note) is still seen
+  // and removes the note rather than leaving it beside an updated row.
   const watching = Object.keys(retryState.watches).length > 0;
 
   useEffect(() => {
@@ -364,11 +380,19 @@ export function Library() {
         const notices = { ...current.notices };
         let changed = false;
         for (const [itemId, watch] of Object.entries(current.watches)) {
-          if (now - watch.startedAt >= watch.deadlineMs) {
+          const age = now - watch.startedAt;
+          if (age >= watch.deadlineMs) {
             notices[itemId] = {
               signature: watch.signature,
               text: watch.settledNotice,
             };
+            changed = true;
+          } else if (!watch.quiet && age >= watch.quietAtMs) {
+            notices[itemId] = {
+              signature: watch.signature,
+              text: watch.settledNotice,
+            };
+            watches[itemId] = { ...watch, quiet: true };
             changed = true;
           } else {
             watches[itemId] = watch;
@@ -535,16 +559,21 @@ export function Library() {
       id: "actions",
       header: "Actions",
       className: "text-right",
-      cell: (item) => (
-        <RetryButton
-          itemId={item.item_id}
-          label={itemLabel(item)}
-          retrying={Boolean(retryState.watches[item.item_id])}
-          blockedReason={item.imdb_id ? undefined : NO_IMDB_RETRY_REASON}
-          settledNotice={retryState.notices[item.item_id]?.text}
-          onAccepted={() => onRetryAccepted(item)}
-        />
-      ),
+      cell: (item) => {
+        // A quiet watch still polls for a late change but no longer spins; the
+        // note it left is the parent's and is dropped as soon as the row moves.
+        const watch = retryState.watches[item.item_id];
+        return (
+          <RetryButton
+            itemId={item.item_id}
+            label={itemLabel(item)}
+            retrying={watch !== undefined && !watch.quiet}
+            blockedReason={item.imdb_id ? undefined : NO_IMDB_RETRY_REASON}
+            settledNotice={retryState.notices[item.item_id]?.text}
+            onAccepted={() => onRetryAccepted(item)}
+          />
+        );
+      },
     },
   ];
 
