@@ -21,6 +21,14 @@ _tls = threading.local()
 # A poster is rendered on demand at the source, so a first request for a large
 # image can outlast the ten seconds the client used to allow.
 REQUEST_TIMEOUT = 15
+# Transport failures worth a second attempt: a slow source, a reset connection,
+# or a body cut off mid-transfer. An HTTP status is never retried - it is an
+# answer, and asking again returns the same one.
+RETRIED_ERRORS = (
+    requests.exceptions.Timeout,
+    requests.exceptions.ConnectionError,
+    requests.exceptions.ChunkedEncodingError,
+)
 # One pause before the single retry of a transport failure, in seconds.
 RETRY_PAUSE = 1
 
@@ -90,8 +98,9 @@ def fetch_poster(imdb_id, etag=None, opts: PosterOptions | None = None):
 def _get(request_url, request_headers, imdb_id):
     """GET the poster, retrying a transport failure exactly once.
 
-    Only a timeout or a broken connection is retried: both are usually a blip
-    and cost one second. An HTTP status - a 404 included - is an answer, not a
+    Only a transport failure is retried (see :data:`RETRIED_ERRORS`): a timeout,
+    a reset connection or a body dropped mid-transfer is usually a blip and
+    costs one second. An HTTP status - a 404 included - is an answer, not a
     transport failure, so it is never retried. A second failure propagates to
     the caller, which maps it to ``error``.
     """
@@ -99,7 +108,7 @@ def _get(request_url, request_headers, imdb_id):
         return _session().get(
             request_url, headers=request_headers, timeout=REQUEST_TIMEOUT
         )
-    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+    except RETRIED_ERRORS as e:
         logger.warning("btttr.cc request for %s failed (%s), retrying once", imdb_id, e)
     time.sleep(RETRY_PAUSE)
     return _session().get(request_url, headers=request_headers, timeout=REQUEST_TIMEOUT)

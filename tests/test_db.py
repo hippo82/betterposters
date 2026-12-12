@@ -159,6 +159,24 @@ def test_mark_error_and_save_poster_clear_it(db_path):
     )
 
 
+def test_mark_error_can_keep_the_first_timestamp(db_path):
+    """A permanently missing poster keeps when it was first seen missing."""
+    conn = db.init_db()
+    db.upsert_items(
+        conn, [{"Id": "a", "Name": "A", "Type": "Movie", "ProviderIds": {}}]
+    )
+    db.mark_error(conn, "a", "no poster at source", keep_at=True)
+    first = fetch_all(db_path, "SELECT error_at FROM posters")[0][0]
+    assert first.endswith("+00:00")
+
+    db.mark_error(conn, "a", "no poster at source", keep_at=True)
+
+    assert fetch_all(db_path, "SELECT last_error, error_at FROM posters")[0] == (
+        "no poster at source",
+        first,
+    )
+
+
 def test_list_items_filters_and_paginates(db_path):
     conn = db.init_db()
     db.upsert_items(

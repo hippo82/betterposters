@@ -1,6 +1,7 @@
 """Tests for app.btttr: conditional GET, failure mapping and per-run cache."""
 
 import logging
+import types
 from dataclasses import replace
 
 import pytest
@@ -21,9 +22,13 @@ def fake(monkeypatch):
 
 @pytest.fixture
 def sleep_calls(monkeypatch):
-    """Record the pauses between retries instead of sleeping through them."""
+    """Record the pauses between retries instead of sleeping through them.
+
+    The module's own ``time`` is replaced (as conftest does for jellyfin), not
+    the stdlib one, so no other caller of ``time.sleep`` is affected.
+    """
     calls = []
-    monkeypatch.setattr(btttr.time, "sleep", calls.append)
+    monkeypatch.setattr(btttr, "time", types.SimpleNamespace(sleep=calls.append))
     return calls
 
 
@@ -39,6 +44,8 @@ def test_200_returns_changed_with_bytes_and_etag(fake):
 
     assert btttr.fetch_poster("tt1") == ("changed", b"jpg", '"new"')
     assert fake.calls[0]["headers"] == {}
+    # The timeout allows an on-demand render; the transport must be asked with it.
+    assert fake.calls[0]["timeout"] == btttr.REQUEST_TIMEOUT == 15
 
 
 def test_404_returns_missing_and_is_logged_as_expected(fake, caplog):
@@ -62,15 +69,22 @@ def test_other_http_errors_return_error(fake, status):
 
 
 @pytest.mark.parametrize(
-    "exception", [requests.exceptions.Timeout, requests.exceptions.ConnectionError]
+    "exception",
+    [
+        requests.exceptions.Timeout,
+        requests.exceptions.ConnectionError,
+        requests.exceptions.ChunkedEncodingError,
+    ],
+    ids=["timeout", "connection-reset", "body-dropped"],
 )
 def test_a_transport_failure_is_retried_once(fake, sleep_calls, exception):
-    """A timeout or a reset is a blip: ask once more, then use the answer."""
+    """A timeout, a reset or a truncated body is a blip: ask once more."""
     fake.queue(exception("upstream is slow"), FakeResponse(200, content=b"jpg"))
 
     assert btttr.fetch_poster("tt1") == ("changed", b"jpg", None)
     assert len(fake.calls) == 2
     assert sleep_calls == [btttr.RETRY_PAUSE]
+    assert [call["timeout"] for call in fake.calls] == [15, 15]
 
 
 def test_a_second_transport_failure_is_an_error(fake, sleep_calls):
@@ -90,10 +104,6 @@ def test_a_404_is_never_retried(fake, sleep_calls):
     assert btttr.fetch_poster("tt1") == ("missing", None, None)
     assert len(fake.calls) == 1
     assert sleep_calls == []
-
-
-def test_the_request_timeout_allows_a_slow_render():
-    assert btttr.REQUEST_TIMEOUT == 15
 
 
 def test_network_exception_returns_error_without_raising(monkeypatch, sleep_calls):

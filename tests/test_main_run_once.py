@@ -184,13 +184,24 @@ def test_source_error_counts_as_skipped_for_season(run_env, caplog):
     assert "Update failed" not in caplog.text
 
 
-@pytest.mark.parametrize("itype", ["Movie", "Series", "Season"])
-def test_missing_source_poster_is_skipped_not_an_error(run_env, db_path, caplog, itype):
+@pytest.mark.parametrize(
+    ("itype", "row_error"),
+    [
+        ("Movie", "no poster at source"),
+        ("Series", "no poster at source"),
+        # A season reuses its series poster, so the series row explains it and
+        # the season row must not join the error list.
+        ("Season", None),
+    ],
+)
+def test_missing_source_poster_is_skipped_not_an_error(
+    run_env, db_path, caplog, itype, row_error
+):
     """No poster at the source is the library's state, not a failure.
 
     btttr.cc redirects to metahub for an id it has no poster for, and metahub
-    answers 404. Nothing was uploadable, so every type skips the same way, the
-    run reports no errors, and the row records why it was skipped.
+    answers 404. Nothing was uploadable, so every type skips, the run reports no
+    errors, and the row that owns the poster records why it was skipped.
     """
     run_env(
         items=[item("m1", itype=itype, imdb="tt1", name="M1")],
@@ -204,13 +215,49 @@ def test_missing_source_poster_is_skipped_not_an_error(run_env, db_path, caplog,
     assert main.last_result["errors"] == 0
     assert main.last_result["skipped"] == 1
     assert main.MISSING_SOURCE == "no poster at source"
-    assert fetch_all(db_path, "SELECT last_error FROM posters") == [
-        ("no poster at source",)
-    ]
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [(row_error,)]
     # one WARNING per item, and no ERROR at all
     records = [r for r in caplog.records if "No poster at source" in r.getMessage()]
     assert [r.levelno for r in records] == [logging.WARNING]
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+def test_one_series_with_a_missing_poster_leaves_one_explained_row(run_env, db_path):
+    """A series and its seasons share one missing poster: one row, not 1+N."""
+    run_env(
+        items=[
+            item("s1", itype="Series", imdb="tt1", name="Show"),
+            item("s1e1", itype="Season", imdb="tt1", name="Show S1"),
+            item("s1e2", itype="Season", imdb="tt1", name="Show S2"),
+        ],
+        fresh_tags={"s1": "t1", "s1e1": "t1", "s1e2": "t1"},
+        posters=fixed("missing"),
+    )
+
+    assert main.run_once(False) == 0
+
+    assert main.last_result["errors"] == 0
+    assert main.last_result["skipped"] == 3
+    assert fetch_all(
+        db_path, "SELECT item_id FROM posters WHERE last_error IS NOT NULL"
+    ) == [("s1",)]
+
+
+def test_a_repeat_run_keeps_the_first_missing_timestamp(run_env, db_path):
+    """A permanently absent poster must not look like it failed again today."""
+    run_env(
+        items=[item("m1", imdb="tt1")],
+        fresh_tags={"m1": "t1"},
+        posters=fixed("missing"),
+    )
+
+    assert main.run_once(False) == 0
+    first = fetch_all(db_path, "SELECT error_at FROM posters")[0][0]
+    assert first.endswith("+00:00")
+
+    assert main.run_once(False) == 0
+
+    assert fetch_all(db_path, "SELECT error_at FROM posters")[0][0] == first
 
 
 def test_a_run_whose_only_problem_is_a_missing_poster_reports_no_errors(
@@ -255,6 +302,99 @@ def test_update_item_skips_a_missing_source_poster(run_env, db_path, caplog):
     ]
     assert "No poster at source" in caplog.text
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+def test_update_item_skips_a_missing_poster_on_a_forced_retry(run_env, db_path, caplog):
+    """A forced retry (the GUI button) must not turn ``missing`` into an error."""
+    env = run_env()
+    record = item("m1", imdb="tt1", name="M1")
+    conn = db.init_db()
+    try:
+        db.upsert_items(conn, [record])
+        with caplog.at_level(logging.WARNING):
+            outcome = main.update_item(
+                conn, record, "tt1", None, None, "missing", None, None, "t1", force=True
+            )
+    finally:
+        conn.close()
+
+    assert outcome == "skipped"
+    assert env.calls["upload"] == []
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [
+        ("no poster at source",)
+    ]
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+def test_retry_item_reports_a_missing_poster_as_skipped(run_env, db_path, caplog):
+    """The other force entry point: the GUI's retry button, driven directly."""
+    env = run_env(
+        items=[item("m1", imdb="tt1", name="M1")],
+        fresh_tags={"m1": "t1"},
+        posters=fixed("missing"),
+    )
+    conn = db.init_db()
+    try:
+        db.upsert_items(conn, [item("m1", imdb="tt1", name="M1")])
+    finally:
+        conn.close()
+
+    with caplog.at_level(logging.WARNING):
+        result = main.retry_item("m1")
+
+    assert result == {"status": "skipped"}
+    assert env.calls["upload"] == []
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [
+        ("no poster at source",)
+    ]
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+def test_restore_that_finds_no_source_poster_is_a_skip(run_env, db_path, caplog):
+    """304 then 404 on the refetch: nothing to restore, and nothing failed."""
+    seed(db_path, "m1", "tt1", "t1", '"e1"')
+    responses = iter(
+        [
+            ("unchanged", None, '"e1"'),
+            ("missing", None, None),
+        ]
+    )
+    env = run_env(
+        items=[item("m1", imdb="tt1")],
+        fresh_tags={"m1": "t9"},
+        posters=lambda imdb_id, etag: next(responses),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        assert main.run_once(False) == 0
+
+    assert env.calls["upload"] == []
+    assert main.last_result["errors"] == 0
+    assert main.last_result["skipped"] == 1
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [
+        ("no poster at source",)
+    ]
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+def test_a_restore_missing_for_a_season_does_not_mark_the_season(run_env, db_path):
+    seed(db_path, "s1e1", "tt1", "t1", '"e1"')
+    responses = iter(
+        [
+            ("unchanged", None, '"e1"'),
+            ("missing", None, None),
+        ]
+    )
+    run_env(
+        items=[item("s1e1", itype="Season", imdb="tt1")],
+        fresh_tags={"s1e1": "t9"},
+        posters=lambda imdb_id, etag: next(responses),
+    )
+
+    assert main.run_once(False) == 0
+
+    assert main.last_result["errors"] == 0
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [(None,)]
 
 
 def test_series_type_counters_are_reported(run_env, db_path):

@@ -299,10 +299,14 @@ def update_item(
     if status == "missing":
         # The source has no poster for this id at all (btttr.cc redirects to
         # metahub, which answers 404). Nothing to upload and nothing went
-        # wrong: every item type skips, and the reason is recorded so the row
-        # explains itself instead of showing a bare skip.
+        # wrong: every item type skips, and the row records why it did instead
+        # of showing a bare skip.
         _log_item_missing(item, imdb_id)
-        db.mark_error(conn, item_id, MISSING_SOURCE)
+        if itype == "Season":
+            # a season reuses its series poster; a poster missing at the source
+            # is recorded once for the series, not per season
+            return "skipped"
+        db.mark_error(conn, item_id, MISSING_SOURCE, keep_at=True)
         return "skipped"
 
     if force:
@@ -358,6 +362,17 @@ def update_item(
                 options_hash=options_hash,
             )
             return "updated"
+        if status2 == "missing":
+            # The conditional fetch had just answered 304, and the unconditional
+            # refetch says the source has no poster: the two disagree, so there
+            # is nothing to restore and nothing this run can fix. Deliberately a
+            # skip, not a failure - the next run decides again, and the row
+            # records which state it saw. A season's series row carries it.
+            _log_item_missing(item, imdb_id)
+            if itype == "Season":
+                return "skipped"
+            db.mark_error(conn, item_id, MISSING_SOURCE, keep_at=True)
+            return "skipped"
         return fail(f"restore upload failed (source status: {status2})")
 
     # source changed (ratings / popularity) or new item -> upload

@@ -43,6 +43,7 @@ class FakeSession:
                 "headers": kwargs.get("headers"),
                 "params": kwargs.get("params"),
                 "data": kwargs.get("data"),
+                "timeout": kwargs.get("timeout"),
             }
         )
         if not queue:
