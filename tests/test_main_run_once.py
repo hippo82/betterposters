@@ -185,17 +185,17 @@ def test_source_error_counts_as_skipped_for_season(run_env, caplog):
 
 
 @pytest.mark.parametrize(
-    ("itype", "row_error"),
+    ("itype", "row_error", "warnings"),
     [
-        ("Movie", "no poster at source"),
-        ("Series", "no poster at source"),
+        ("Movie", "no poster at source", 1),
+        ("Series", "no poster at source", 1),
         # A season reuses its series poster, so the series row explains it and
-        # the season row must not join the error list.
-        ("Season", None),
+        # the season row must not join the error list - nor repeat the log line.
+        ("Season", None, 0),
     ],
 )
 def test_missing_source_poster_is_skipped_not_an_error(
-    run_env, db_path, caplog, itype, row_error
+    run_env, db_path, caplog, itype, row_error, warnings
 ):
     """No poster at the source is the library's state, not a failure.
 
@@ -216,9 +216,9 @@ def test_missing_source_poster_is_skipped_not_an_error(
     assert main.last_result["skipped"] == 1
     assert main.MISSING_SOURCE == "no poster at source"
     assert fetch_all(db_path, "SELECT last_error FROM posters") == [(row_error,)]
-    # one WARNING per item, and no ERROR at all
+    # one WARNING per missing poster, and no ERROR at all
     records = [r for r in caplog.records if "No poster at source" in r.getMessage()]
-    assert [r.levelno for r in records] == [logging.WARNING]
+    assert [r.levelno for r in records] == [logging.WARNING] * warnings
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
 
 
@@ -241,6 +241,32 @@ def test_one_series_with_a_missing_poster_leaves_one_explained_row(run_env, db_p
     assert fetch_all(
         db_path, "SELECT item_id FROM posters WHERE last_error IS NOT NULL"
     ) == [("s1",)]
+
+
+def test_one_series_with_a_missing_poster_logs_one_warning(run_env, caplog):
+    """One log line per missing poster: the series owns it, its seasons repeat it.
+
+    Every season inherits the series' IMDb id, so they all hit the same missing
+    poster. Only the row that carries the explanation may report it.
+    """
+    run_env(
+        items=[
+            item("s1", itype="Series", imdb="tt1", name="Show"),
+            item("s1e1", itype="Season", imdb="tt1", name="Show S1"),
+            item("s1e2", itype="Season", imdb="tt1", name="Show S2"),
+        ],
+        fresh_tags={"s1": "t1", "s1e1": "t1", "s1e2": "t1"},
+        posters=fixed("missing"),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        assert main.run_once(False) == 0
+
+    records = [r for r in caplog.records if "No poster at source" in r.getMessage()]
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert "Series 'Show'" in records[0].getMessage()
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
 
 
 def test_a_repeat_run_keeps_the_first_missing_timestamp(run_env, db_path):

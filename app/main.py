@@ -95,7 +95,11 @@ def _log_item_error(item, imdb_id, reason):
 
 
 def _log_item_missing(item, imdb_id):
-    """One WARNING per item the source has no poster for: expected, not a fault."""
+    """One WARNING per missing source poster: expected, not a fault.
+
+    Seasons never call this: a season reuses its series poster, so the series
+    (or the movie) row is the one that owns the explanation.
+    """
     logger.warning(
         "No poster at source: %s '%s' (imdb=%s, id=%s) - skipped",
         item.get("Type") or "unknown",
@@ -299,18 +303,18 @@ def update_item(
     if status == "missing":
         # The source has no poster for this id at all (btttr.cc redirects to
         # metahub, which answers 404). Nothing to upload and nothing went
-        # wrong: every item type skips, and the row records why it did instead
-        # of showing a bare skip.
-        _log_item_missing(item, imdb_id)
+        # wrong: every item type skips, and the row that owns the poster
+        # records why it did instead of showing a bare skip.
         if itype == "Season":
             # a season reuses its series poster; a poster missing at the source
-            # is recorded once for the series, not per season. The season row
-            # writes nothing, so an error it still carries from an earlier run
-            # has to be cleared here: nothing else would ever touch it again
-            # while the poster stays absent, and the row would stay red with a
-            # reason this run just contradicted.
+            # is logged and recorded once for the series, not per season. The
+            # season row writes nothing, so an error it still carries from an
+            # earlier run has to be cleared here: nothing else would ever touch
+            # it again while the poster stays absent, and the row would stay red
+            # with a reason this run just contradicted.
             db.clear_error(conn, item_id)
             return "skipped"
+        _log_item_missing(item, imdb_id)
         db.mark_error(conn, item_id, MISSING_SOURCE, keep_at=True)
         return "skipped"
 
@@ -375,14 +379,14 @@ def update_item(
             # refetch says the source has no poster: the two disagree, so there
             # is nothing to restore and nothing this run can fix. Deliberately a
             # skip, not a failure. A season records nothing at all here - its
-            # series row only carries the anomaly if the series itself is fetched
-            # missing in this run; otherwise the series' own fetch may answer
-            # unchanged and clear that row's error, so the season's skip is
-            # explained by the log line alone.
-            _log_item_missing(item, imdb_id)
+            # series row carries the anomaly if the series itself is fetched
+            # missing in this run - and it does not repeat the series' log line
+            # either: one missing poster explains one item, not every season of
+            # it.
             if itype == "Season":
                 db.clear_error(conn, item_id)
                 return "skipped"
+            _log_item_missing(item, imdb_id)
             db.mark_error(conn, item_id, MISSING_SOURCE, keep_at=True)
             return "skipped"
         return fail(f"restore upload failed (source status: {status2})")
