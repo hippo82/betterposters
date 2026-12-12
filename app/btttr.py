@@ -8,6 +8,7 @@ response.
 
 import logging
 import threading
+import time
 
 import requests
 
@@ -16,6 +17,12 @@ from .posters import PosterOptions, options_hash, poster_url
 
 # thread-local sessions so parallel checks each reuse their own connection pool
 _tls = threading.local()
+
+# A poster is rendered on demand at the source, so a first request for a large
+# image can outlast the ten seconds the client used to allow.
+REQUEST_TIMEOUT = 15
+# One pause before the single retry of a transport failure, in seconds.
+RETRY_PAUSE = 1
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +65,8 @@ def fetch_poster(imdb_id, etag=None, opts: PosterOptions | None = None):
     Returns (status, bytes, new_etag):
       status 'unchanged' -> 304, the generated poster has not changed
       status 'changed'   -> 200 with new bytes and (possibly) a new ETag
-      status 'error'     -> HTTP error or network failure
+      status 'missing'   -> 404, the source has no poster for this id at all
+      status 'error'     -> any other HTTP error or a network failure
 
     ``opts`` defaults to the live settings, so a caller that has no snapshot
     (a one-off preview, a retry) still requests the configured poster.
@@ -79,11 +87,29 @@ def fetch_poster(imdb_id, etag=None, opts: PosterOptions | None = None):
         return result
 
 
+def _get(request_url, request_headers, imdb_id):
+    """GET the poster, retrying a transport failure exactly once.
+
+    Only a timeout or a broken connection is retried: both are usually a blip
+    and cost one second. An HTTP status - a 404 included - is an answer, not a
+    transport failure, so it is never retried. A second failure propagates to
+    the caller, which maps it to ``error``.
+    """
+    try:
+        return _session().get(
+            request_url, headers=request_headers, timeout=REQUEST_TIMEOUT
+        )
+    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+        logger.warning("btttr.cc request for %s failed (%s), retrying once", imdb_id, e)
+    time.sleep(RETRY_PAUSE)
+    return _session().get(request_url, headers=request_headers, timeout=REQUEST_TIMEOUT)
+
+
 def _fetch_poster(imdb_id, etag, opts: PosterOptions):
     request_url = poster_url(imdb_id, opts)
     request_headers = {"If-None-Match": etag} if etag else {}
     try:
-        response = _session().get(request_url, headers=request_headers, timeout=10)
+        response = _get(request_url, request_headers, imdb_id)
     except requests.exceptions.RequestException as e:
         logger.error("btttr.cc request failed for %s: %s", imdb_id, e)
         return "error", None, None
@@ -93,14 +119,19 @@ def _fetch_poster(imdb_id, etag, opts: PosterOptions):
     if response.status_code == 200:
         return "changed", response.content, response.headers.get("ETag")
     if response.status_code == 404:
-        logger.error(
-            "btttr.cc has no poster for %s (HTTP 404): %s", imdb_id, request_url
-        )
-    else:
-        logger.error(
-            "btttr.cc returned HTTP %s for %s: %s",
-            response.status_code,
+        # btttr.cc answers 302 to metahub for an id it has no generated poster
+        # for, and metahub answers 404. That is a fact about the library, not a
+        # fault: the item is skipped, so this is reported at WARNING.
+        logger.warning(
+            "btttr.cc has no poster for %s (HTTP 404, expected): %s",
             imdb_id,
             request_url,
         )
+        return "missing", None, None
+    logger.error(
+        "btttr.cc returned HTTP %s for %s: %s",
+        response.status_code,
+        imdb_id,
+        request_url,
+    )
     return "error", None, None

@@ -1,5 +1,6 @@
 """Tests for app.btttr: conditional GET, failure mapping and per-run cache."""
 
+import logging
 from dataclasses import replace
 
 import pytest
@@ -18,6 +19,14 @@ def fake(monkeypatch):
     return session
 
 
+@pytest.fixture
+def sleep_calls(monkeypatch):
+    """Record the pauses between retries instead of sleeping through them."""
+    calls = []
+    monkeypatch.setattr(btttr.time, "sleep", calls.append)
+    return calls
+
+
 def test_304_returns_unchanged(fake):
     fake.queue(FakeResponse(304))
 
@@ -32,15 +41,62 @@ def test_200_returns_changed_with_bytes_and_etag(fake):
     assert fake.calls[0]["headers"] == {}
 
 
-@pytest.mark.parametrize("status", [404, 500])
-def test_404_and_500_return_error(fake, status):
+def test_404_returns_missing_and_is_logged_as_expected(fake, caplog):
+    """No generated poster at the source is a fact, not a fault."""
+    fake.queue(FakeResponse(404))
+
+    with caplog.at_level(logging.WARNING, logger="app.btttr"):
+        assert btttr.fetch_poster("tt1") == ("missing", None, None)
+
+    assert fake.calls
+    assert [r.levelno for r in caplog.records] == [logging.WARNING]
+    assert "no poster" in caplog.text
+
+
+@pytest.mark.parametrize("status", [400, 500, 503])
+def test_other_http_errors_return_error(fake, status):
     fake.queue(FakeResponse(status))
 
     assert btttr.fetch_poster("tt1") == ("error", None, None)
     assert fake.calls
 
 
-def test_network_exception_returns_error_without_raising(monkeypatch):
+@pytest.mark.parametrize(
+    "exception", [requests.exceptions.Timeout, requests.exceptions.ConnectionError]
+)
+def test_a_transport_failure_is_retried_once(fake, sleep_calls, exception):
+    """A timeout or a reset is a blip: ask once more, then use the answer."""
+    fake.queue(exception("upstream is slow"), FakeResponse(200, content=b"jpg"))
+
+    assert btttr.fetch_poster("tt1") == ("changed", b"jpg", None)
+    assert len(fake.calls) == 2
+    assert sleep_calls == [btttr.RETRY_PAUSE]
+
+
+def test_a_second_transport_failure_is_an_error(fake, sleep_calls):
+    fake.queue(
+        requests.exceptions.Timeout("slow"),
+        requests.exceptions.Timeout("still slow"),
+    )
+
+    assert btttr.fetch_poster("tt1") == ("error", None, None)
+    assert len(fake.calls) == 2
+    assert len(sleep_calls) == 1
+
+
+def test_a_404_is_never_retried(fake, sleep_calls):
+    fake.queue(FakeResponse(404))
+
+    assert btttr.fetch_poster("tt1") == ("missing", None, None)
+    assert len(fake.calls) == 1
+    assert sleep_calls == []
+
+
+def test_the_request_timeout_allows_a_slow_render():
+    assert btttr.REQUEST_TIMEOUT == 15
+
+
+def test_network_exception_returns_error_without_raising(monkeypatch, sleep_calls):
     session = FakeSession([])
 
     def explode(url, **kwargs):
@@ -116,8 +172,16 @@ def test_clear_cache_forces_refetch(fake):
     assert len(fake.calls) == 2
 
 
-def test_error_is_cached_too(fake):
+def test_missing_is_cached_too(fake):
     fake.queue(FakeResponse(404))
+
+    assert btttr.fetch_poster("tt1") == ("missing", None, None)
+    assert btttr.fetch_poster("tt1") == ("missing", None, None)
+    assert len(fake.calls) == 1
+
+
+def test_error_is_cached_too(fake):
+    fake.queue(FakeResponse(500))
 
     assert btttr.fetch_poster("tt1") == ("error", None, None)
     assert btttr.fetch_poster("tt1") == ("error", None, None)

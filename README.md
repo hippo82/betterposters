@@ -180,9 +180,15 @@ default `1000`); the `data/` directory must be writable by that uid/gid.
 Operational notes:
 
 - **Error logging:** failed items are written to the log with the item type,
-  name, IMDb id and the reason (e.g. `btttr.cc` HTTP 404, Jellyfin upload HTTP
-  status). The console (container) log is always used; set `LOG_FILE` to also
-  append to a file and `LOG_LEVEL` to change verbosity (default `INFO`).
+  name, IMDb id and the reason (e.g. a Jellyfin upload HTTP status). The console
+  (container) log is always used; set `LOG_FILE` to also append to a file and
+  `LOG_LEVEL` to change verbosity (default `INFO`).
+- **No poster at the source:** when btttr.cc has no poster for an item (it
+  redirects to metahub, which answers `404`) the item is *skipped*, not counted
+  as an error: it is logged once at `WARNING` and its row records
+  `last_error = "no poster at source"`, so the dashboard's error count stays
+  meaningful. A timeout or a dropped connection is retried once after a one
+  second pause before the item is failed.
 - **Parallel checks:** btttr.cc ETags are checked with `CHECK_WORKERS` threads
   (a setting, default `10`), so a full library check is fast.
 - **Pruning:** DB rows for items that are no longer in the Jellyfin library

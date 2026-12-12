@@ -184,6 +184,79 @@ def test_source_error_counts_as_skipped_for_season(run_env, caplog):
     assert "Update failed" not in caplog.text
 
 
+@pytest.mark.parametrize("itype", ["Movie", "Series", "Season"])
+def test_missing_source_poster_is_skipped_not_an_error(run_env, db_path, caplog, itype):
+    """No poster at the source is the library's state, not a failure.
+
+    btttr.cc redirects to metahub for an id it has no poster for, and metahub
+    answers 404. Nothing was uploadable, so every type skips the same way, the
+    run reports no errors, and the row records why it was skipped.
+    """
+    run_env(
+        items=[item("m1", itype=itype, imdb="tt1", name="M1")],
+        fresh_tags={"m1": "t1"},
+        posters=fixed("missing"),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        assert main.run_once(False) == 0
+
+    assert main.last_result["errors"] == 0
+    assert main.last_result["skipped"] == 1
+    assert main.MISSING_SOURCE == "no poster at source"
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [
+        ("no poster at source",)
+    ]
+    # one WARNING per item, and no ERROR at all
+    records = [r for r in caplog.records if "No poster at source" in r.getMessage()]
+    assert [r.levelno for r in records] == [logging.WARNING]
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+def test_a_run_whose_only_problem_is_a_missing_poster_reports_no_errors(
+    run_env, db_path
+):
+    run_env(
+        items=[item("m1", imdb="tt1"), item("m2", imdb="tt2")],
+        fresh_tags={"m1": "t1", "m2": "t2"},
+        posters=lambda imdb_id, etag: (
+            ("missing", None, None) if imdb_id == "tt1" else ("changed", b"jpg", '"e2"')
+        ),
+    )
+
+    assert main.run_once(False) == 0
+
+    assert main.last_result["errors"] == 0
+    assert main.last_result["updated"] == 1
+    assert main.last_result["skipped"] == 1
+    assert fetch_all(
+        db_path, "SELECT item_id, last_error FROM posters ORDER BY item_id"
+    ) == [("m1", "no poster at source"), ("m2", None)]
+
+
+def test_update_item_skips_a_missing_source_poster(run_env, db_path, caplog):
+    """The decision table alone: ``missing`` is a skip, never an error."""
+    env = run_env()
+    record = item("m1", imdb="tt1", name="M1")
+    conn = db.init_db()
+    try:
+        db.upsert_items(conn, [record])
+        with caplog.at_level(logging.WARNING):
+            outcome = main.update_item(
+                conn, record, "tt1", None, None, "missing", None, None, "t1"
+            )
+    finally:
+        conn.close()
+
+    assert outcome == "skipped"
+    assert env.calls["upload"] == []
+    assert fetch_all(db_path, "SELECT last_error FROM posters") == [
+        ("no poster at source",)
+    ]
+    assert "No poster at source" in caplog.text
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
 def test_series_type_counters_are_reported(run_env, db_path):
     seed(db_path, "s2", "tt2", "t2", '"e2"')
     run_env(

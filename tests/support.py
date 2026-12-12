@@ -47,7 +47,12 @@ class FakeSession:
         )
         if not queue:
             raise AssertionError(f"unexpected request {method} {url}")
-        return queue.pop(0)
+        queued = queue.pop(0)
+        # A queued exception instance is raised, so a test can script a
+        # transport failure followed by a real response.
+        if isinstance(queued, BaseException):
+            raise queued
+        return queued
 
     def get(self, url, **kwargs):
         return self._next(self._responses, "GET", url, kwargs)

@@ -57,6 +57,9 @@ TAG_FETCH_FAILED = "Jellyfin tag fetch failed"
 # The key is wrong, not the network: the operator has something to fix, and the
 # generic "unreachable" would send them looking at the server instead.
 AUTH_REJECTED = "Jellyfin rejected the API key"
+# Recorded on the row of an item the source has no poster for. It is a skip, not
+# a failure, but the row must explain itself rather than show a bare "skipped".
+MISSING_SOURCE = "no poster at source"
 
 
 def _setup_logging():
@@ -88,6 +91,17 @@ def _log_item_error(item, imdb_id, reason):
         imdb_id or "-",
         item.get("Id"),
         reason,
+    )
+
+
+def _log_item_missing(item, imdb_id):
+    """One WARNING per item the source has no poster for: expected, not a fault."""
+    logger.warning(
+        "No poster at source: %s '%s' (imdb=%s, id=%s) - skipped",
+        item.get("Type") or "unknown",
+        item.get("Name"),
+        imdb_id or "-",
+        item.get("Id"),
     )
 
 
@@ -265,8 +279,9 @@ def update_item(
 ) -> str:
     """Apply the update decision table to one already-checked item.
 
-    Returns ``"updated"``, ``"skipped"`` or ``"error"``. Failures are logged
-    and recorded on the item's row before the caller bumps its counters.
+    Returns ``"updated"``, ``"skipped"`` or ``"error"``. A source that has no
+    poster for the item (``missing``) is a skip, not a failure. Failures are
+    logged and recorded on the item's row before the caller bumps its counters.
 
     ``cfg`` is the run's snapshot; ``None`` means nobody captured one (a
     one-off retry) and the collaborators resolve the live settings instead.
@@ -280,6 +295,15 @@ def update_item(
         _log_item_error(item, imdb_id, reason)
         db.mark_error(conn, item_id, reason)
         return "error"
+
+    if status == "missing":
+        # The source has no poster for this id at all (btttr.cc redirects to
+        # metahub, which answers 404). Nothing to upload and nothing went
+        # wrong: every item type skips, and the reason is recorded so the row
+        # explains itself instead of showing a bare skip.
+        _log_item_missing(item, imdb_id)
+        db.mark_error(conn, item_id, MISSING_SOURCE)
+        return "skipped"
 
     if force:
         # A manual retry ignores the decision table but still needs bytes: a
